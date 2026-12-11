@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:initialLayout="@layout/counter" android:minWidth="148dp" android:minHeight="110dp"
+    android:targetCellWidth="2" android:targetCellHeight="2"
+    android:configure="dev.widgetlab.samples.TestActivity" android:widgetFeatures="reconfigurable"
+    android:widgetCategory="home_screen" android:resizeMode="horizontal|vertical" />

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:gravity="center_vertical"
+    android:padding="10dp" android:background="#DDF0E9">
+    <TextView android:id="@+id/sample_reading" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textSize="17sp" android:textColor="#172E27" android:text="Test weather · 20 °C" />
+    <TextView android:id="@+id/sample_count" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textSize="15sp" android:textColor="#172E27" android:text="Provider updates 0" />
+    <TextClock android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textSize="15sp" android:textColor="#172E27"
+        android:format12Hour="'Clock 'HH:mm" android:format24Hour="'Clock 'HH:mm" />
+    <TextView android:id="@+id/sample_step" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:minHeight="48dp" android:gravity="center_vertical" android:textSize="16sp" android:textStyle="bold"
+        android:textColor="#005B42" android:text="Advance test reading" android:background="?android:attr/selectableItemBackground" />
+</LinearLayout>

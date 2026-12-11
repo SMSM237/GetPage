@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.widgetlab.dashboard" android:versionCode="16" android:versionName="0.16">
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36" />
+    <uses-feature android:name="android.software.app_widgets" android:required="true" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <queries>
+        <intent>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+    </queries>
+    <application android:theme="@style/DashboardTheme" android:label="@string/app_name"
+        android:icon="@drawable/app_icon"
+        android:allowBackup="false" android:supportsRtl="true">
+        <provider android:name=".HomeFrameProvider" android:authorities="dev.widgetlab.dashboard.frames"
+            android:exported="false" android:grantUriPermissions="true" />
+        <activity android:name=".DashboardActivity" android:exported="true" android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".HomeTapActivity" android:exported="false"
+            android:excludeFromRecents="true" android:noHistory="true" android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay" />
+        <activity android:name=".HomeEditActivity" android:exported="false"
+            android:excludeFromRecents="true" android:taskAffinity="" android:theme="@style/HomeEditTheme" />
+        <activity-alias android:name=".HomeConfiguration" android:targetActivity=".HomeEditActivity"
+            android:exported="true" android:permission="android.permission.BIND_APPWIDGET" />
+        <service android:name=".HomeSyncService" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled continuous refresh for selected Android home screen widgets" />
+        </service>
+        <receiver android:name=".HomeControlReceiver" android:exported="false" />
+        <receiver android:name=".HomePublisher" android:exported="false" android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/home_widget" />
+        </receiver>
+    </application>
+</manifest>
+
+

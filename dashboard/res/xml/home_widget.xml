@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="320dp" android:minHeight="420dp"
+    android:minResizeWidth="144dp" android:minResizeHeight="144dp"
+    android:targetCellWidth="5" android:targetCellHeight="6"
+    android:resizeMode="horizontal|vertical" android:widgetCategory="home_screen"
+    android:configure="dev.widgetlab.dashboard.HomeConfiguration"
+    android:widgetFeatures="reconfigurable|configuration_optional"
+    android:initialLayout="@layout/home" android:previewLayout="@layout/home"
+    android:updatePeriodMillis="0" />

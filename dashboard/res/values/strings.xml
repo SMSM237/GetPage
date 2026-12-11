@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GetPage</string>
+    <string name="widget_setup">GetPage 설정</string>
+    <string name="home_sync_enable">GetPage · 갱신 켜기</string>
+    <string name="home_sync_title">GetPage 자동 갱신</string>
+    <string name="pin_from_home">홈 화면을 길게 눌러 GetPage 위젯을 추가하세요.</string>
+    <string name="pin_before_sync">홈에 GetPage 위젯을 놓은 뒤 자동 갱신을 켜세요.</string>
+    <string name="pin_from_widget_menu">홈의 위젯 메뉴에서 GetPage를 추가해 주세요.</string>
+    <string name="add_before_editing">GetPage에서 배치할 위젯을 먼저 추가해 주세요.</string>
+</resources>

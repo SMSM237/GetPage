@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/whole_dday" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:gravity="center_vertical" android:padding="9dp"
+    android:background="#E2D7FA">
+    <TextView android:id="@+id/event_name" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textColor="#281C42" android:textSize="18sp" android:textStyle="bold" />
+    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:textColor="#281C42" android:textSize="13sp" android:text="Tap to choose an event" />
+</LinearLayout>

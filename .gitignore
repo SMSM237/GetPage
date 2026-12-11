@@ -1,0 +1,11 @@
+/build/
+/local.properties
+*.apk
+*.apks
+*.aab
+*.keystore
+*.jks
+*.p12
+*.pfx
+.env
+.env.*

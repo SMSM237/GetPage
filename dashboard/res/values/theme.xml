@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ink">#222139</color>
+    <color name="muted">#5B596E</color>
+    <color name="accent">#4D43AD</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="accent_surface">#E9E4FF</color>
+    <color name="paper">#F8F7FC</color>
+    <color name="canvas">#EEEDF5</color>
+    <color name="line">#D8D5E6</color>
+    <color name="white">#FFFFFF</color>
+    <color name="tile_surface">#F0EEF7</color>
+    <color name="danger">#A42439</color>
+    <color name="disabled_ink">#777489</color>
+    <color name="positive">#23624F</color>
+    <color name="positive_surface">#E1F2E9</color>
+    <style name="DashboardTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">@font/wanted_regular</item>
+        <item name="android:windowBackground">@color/paper</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorBackgroundFloating">@color/white</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>
+
