@@ -46,6 +46,13 @@ import android.widget.RemoteViews;
 import android.widget.TextView;
 
 import java.text.Collator;
+import java.text.Normalizer;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.function.Consumer;
@@ -55,7 +62,18 @@ final class WidgetPicker extends Dialog {
     private final Activity activity;
     private final AppWidgetManager manager;
     private final ArrayList<Entry> all = new ArrayList<>();
-    private final ArrayList<Entry> results = new ArrayList<>();
+    private final ArrayList<Choice> results = new ArrayList<>();
+    private final Map<String, Drawable.ConstantState> icons = new HashMap<>();
+    private final Set<String> sharedAppNames = new HashSet<>();
+    private final Set<String> sharedWidgetNames = new HashSet<>();
+    private TextView title;
+    private View filtersBar;
+    private View searchBar;
+    private View back;
+    private Choice variants;
+    private int listPosition;
+    private int listOffset;
+    private boolean queryFailed;
     private final LruCache<ComponentName, Preview> previews = new LruCache<>(20);
     private final Typeface regular;
     private final Typeface bold;
@@ -81,17 +99,74 @@ final class WidgetPicker extends Dialog {
         regular = activity.getResources().getFont(R.font.wanted_regular);
         bold = activity.getResources().getFont(R.font.wanted_bold);
 
-        for (AppWidgetProviderInfo info : manager.getInstalledProvidersForProfile(Process.myUserHandle())) {
-            if (!info.provider.getPackageName().equals(activity.getPackageName())
-                    && (info.widgetCategory & AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN) != 0) {
-                all.add(entry(info));
+        loadProviders();
+    }
+
+    private void loadProviders() {
+        all.clear();
+        sharedAppNames.clear();
+        sharedWidgetNames.clear();
+        Map<String, String> owners = new HashMap<>();
+        queryFailed = false;
+        Set<ComponentName> seen = new HashSet<>();
+        Map<String, String> packages = new HashMap<>();
+        List<AppWidgetProviderInfo> available;
+        try {
+            available = manager.getInstalledProvidersForProfile(Process.myUserHandle());
+        } catch (RuntimeException unavailable) {
+            queryFailed = true;
+            return;
+        }
+        for (AppWidgetProviderInfo info : available) {
+            if (info == null || info.provider == null
+                    || info.provider.getPackageName().equals(activity.getPackageName())
+                    || (info.widgetCategory & AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN) == 0
+                    || (info.widgetFeatures & AppWidgetProviderInfo.WIDGET_FEATURE_HIDE_FROM_PICKER) != 0
+                    || !seen.add(info.provider)) continue;
+            try {
+                Entry entry = entry(info);
+                String key = normalized(entry.appName);
+                String other = packages.putIfAbsent(key, info.provider.getPackageName());
+                if (other != null && !other.equals(info.provider.getPackageName())) sharedAppNames.add(key);
+                String name = normalized(entry.name);
+                String owner = owners.putIfAbsent(name, info.provider.getPackageName());
+                if (owner != null && !owner.equals(info.provider.getPackageName())) sharedWidgetNames.add(name);
+                all.add(entry);
+            } catch (RuntimeException unavailable) {
+                Log.w(TAG, "widget_metadata_unavailable");
             }
         }
         Collator order = Collator.getInstance();
         all.sort((a, b) -> {
             int byApp = order.compare(a.appName, b.appName);
-            return byApp == 0 ? order.compare(a.name, b.name) : byApp;
+            if (byApp != 0) return byApp;
+            int byName = order.compare(normalized(a.name), normalized(b.name));
+            if (byName != 0) return byName;
+            if (a.width != b.width) return Integer.compare(a.width, b.width);
+            if (a.height != b.height) return Integer.compare(a.height, b.height);
+            return a.info.provider.compareTo(b.info.provider);
         });
+    }
+
+    // Ignore case, compatibility forms and invisible separators while keeping the provider identity.
+    private static String normalized(String text) {
+        return Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)
+                .replaceAll("[\\p{Cf}\\p{Z}\\s]+", "");
+    }
+
+    @Override
+    public void cancel() {
+        if (variants == null) {
+            super.cancel();
+            return;
+        }
+        variants = null;
+        title.setText("위젯 고르기");
+        back.setContentDescription("닫기");
+        searchBar.setVisibility(View.VISIBLE);
+        filtersBar.setVisibility(View.VISIBLE);
+        filter(search.getText().toString());
+        grid.setSelectionFromTop(listPosition, listOffset);
     }
 
     private void build(Consumer<AppWidgetProviderInfo> select) {
@@ -113,16 +188,20 @@ final class WidgetPicker extends Dialog {
         LinearLayout heading = new LinearLayout(activity);
         heading.setGravity(Gravity.CENTER_VERTICAL);
         View close = PageUi.iconButton(activity, R.drawable.ui_back, "닫기", false);
-        close.setOnClickListener(view -> dismiss());
-        LinearLayout.LayoutParams back = new LinearLayout.LayoutParams(dp(48), dp(48));
-        back.setMarginEnd(dp(6));
-        heading.addView(close, back);
-        TextView title = PageUi.heading(activity, "위젯 고르기", 24);
+        back = close;
+        close.setOnClickListener(view -> cancel());
+        LinearLayout.LayoutParams backSize = new LinearLayout.LayoutParams(dp(48), dp(48));
+        backSize.setMarginEnd(dp(6));
+        heading.addView(close, backSize);
+        title = PageUi.heading(activity, "위젯 고르기", 23);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
         title.setLetterSpacing(-.022f);
         heading.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         page.addView(heading);
 
         LinearLayout searchBox = new LinearLayout(activity);
+        searchBar = searchBox;
         searchBox.setGravity(Gravity.CENTER_VERTICAL);
         searchBox.setBackground(PageUi.shape(activity, R.color.white, 18, R.color.line));
         ImageView magnifier = new ImageView(activity);
@@ -163,6 +242,7 @@ final class WidgetPicker extends Dialog {
         filters.setOrientation(LinearLayout.HORIZONTAL);
         int first = addSizeFilters(filters);
         HorizontalScrollView filterBar = new HorizontalScrollView(activity);
+        filtersBar = filterBar;
         filterBar.setHorizontalScrollBarEnabled(false);
         filterBar.addView(filters);
         page.addView(filterBar);
@@ -179,9 +259,13 @@ final class WidgetPicker extends Dialog {
         emptyTitle = PageUi.heading(activity, "", 17);
         emptyTitle.setGravity(Gravity.CENTER);
         empty.addView(emptyTitle);
-        if (!all.isEmpty()) {
-            Button reset = PageUi.button(activity, "검색 및 크기 초기화", PageUi.Tone.TEXT, 0);
+        {
+            Button reset = PageUi.button(activity, all.isEmpty() ? "다시 불러오기" : "검색 및 크기 초기화", PageUi.Tone.TEXT, 0);
             reset.setOnClickListener(view -> {
+                if (all.isEmpty()) {
+                    loadProviders();
+                    reset.setText(all.isEmpty() ? "다시 불러오기" : "검색 및 크기 초기화");
+                }
                 filters.check(first);
                 search.setText("");
             });
@@ -194,7 +278,7 @@ final class WidgetPicker extends Dialog {
         grid = new GridView(activity);
         grid.setId(R.id.widget_picker_grid);
         grid.setNumColumns(GridView.AUTO_FIT);
-        grid.setColumnWidth(dp(145));
+        grid.setColumnWidth(dp(activity.getResources().getConfiguration().fontScale > 1.18f ? 200 : 148));
         grid.setHorizontalSpacing(dp(12));
         grid.setVerticalSpacing(dp(12));
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
@@ -207,9 +291,23 @@ final class WidgetPicker extends Dialog {
         adapter = new PreviewAdapter();
         grid.setAdapter(adapter);
         grid.setOnItemClickListener((parent, view, position, rowId) -> {
-            AppWidgetProviderInfo info = results.get(position).info;
+            if (position < 0 || position >= results.size()) return;
+            Choice chosen = results.get(position);
+            if (chosen.items.size() > 1) {
+                listPosition = grid.getFirstVisiblePosition();
+                listOffset = grid.getChildCount() == 0 ? 0 : grid.getChildAt(0).getTop();
+                activity.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(search.getWindowToken(), 0);
+                search.clearFocus();
+                variants = chosen;
+                title.setText(chosen.first().name);
+                back.setContentDescription("위젯 목록으로");
+                searchBar.setVisibility(View.GONE);
+                filtersBar.setVisibility(View.GONE);
+                filter("");
+                return;
+            }
             dismiss();
-            select.accept(info);
+            select.accept(chosen.first().info);
         });
 
         search.addTextChangedListener(new TextWatcher() {
@@ -281,17 +379,29 @@ final class WidgetPicker extends Dialog {
     }
 
     private void filter(String query) {
-        String term = query.trim().toLowerCase(Locale.ROOT);
+        String term = normalized(query);
         results.clear();
-        for (Entry entry : all) {
-            if (entry.searchKey.contains(term) && (sizeFilter == SizeFilter.ALL || entry.sizeFilter == sizeFilter)) {
-                results.add(entry);
+        if (variants == null) {
+            Map<String, Choice> groups = new LinkedHashMap<>();
+            for (Entry entry : all) {
+                if (!entry.searchKey.contains(term) || (sizeFilter != SizeFilter.ALL && entry.sizeFilter != sizeFilter)) continue;
+                String key = entry.info.provider.getPackageName() + "/" + normalized(entry.name);
+                groups.computeIfAbsent(key, ignored -> new Choice()).items.add(entry);
             }
+            results.addAll(groups.values());
+            matches.setText(activity.getString(R.string.widget_count, results.size()));
+        } else {
+            for (Entry entry : variants.items) {
+                Choice choice = new Choice();
+                choice.items.add(entry);
+                results.add(choice);
+            }
+            matches.setText(activity.getString(R.string.choose_variant, variants.first().appName, results.size()));
         }
         adapter.notifyDataSetChanged();
         grid.setSelection(0);
-        matches.setText("위젯 " + results.size() + "개");
-        emptyTitle.setText(all.isEmpty() ? "추가할 수 있는 위젯이 없어요"
+        emptyTitle.setText(queryFailed ? "위젯 목록을 불러오지 못했어요"
+                : all.isEmpty() ? "추가할 수 있는 위젯이 없어요"
                 : term.isEmpty() ? "선택한 크기의 위젯이 없어요" : "일치하는 위젯이 없어요");
         empty.setVisibility(results.isEmpty() ? View.VISIBLE : View.GONE);
         grid.setVisibility(results.isEmpty() ? View.GONE : View.VISIBLE);
@@ -307,15 +417,30 @@ final class WidgetPicker extends Dialog {
         } catch (PackageManager.NameNotFoundException ignored) {
             // A package can be removed while the picker is being opened.
         }
-        float density = activity.getResources().getDisplayMetrics().density;
-        int width = info.targetCellWidth > 0 ? info.targetCellWidth : approximateCells(info.minWidth / density);
-        int height = info.targetCellHeight > 0 ? info.targetCellHeight : approximateCells(info.minHeight / density);
-        return new Entry(info, name, appName, packageName, width, height,
+        String description = "";
+        try {
+            CharSequence value = info.loadDescription(activity);
+            if (value != null) description = value.toString().trim();
+        } catch (RuntimeException ignored) {
+            // Descriptions are optional and may belong to a disabled resource package.
+        }
+        int width = WidgetLayoutState.span(activity, info, true);
+        int height = WidgetLayoutState.span(activity, info, false);
+        return new Entry(info, name, appName, packageName, description, width, height,
                 info.targetCellWidth <= 0 || info.targetCellHeight <= 0);
     }
 
-    private static int approximateCells(float minimumDp) {
-        return Math.max(1, (int) Math.ceil((minimumDp + 30) / 70));
+    private Drawable icon(Entry entry) {
+        String pkg = entry.info.provider.getPackageName();
+        Drawable.ConstantState state = icons.get(pkg);
+        if (state != null) return state.newDrawable(activity.getResources());
+        try {
+            Drawable icon = activity.getPackageManager().getApplicationIcon(pkg);
+            if (icon.getConstantState() != null) icons.put(pkg, icon.getConstantState());
+            return icon;
+        } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+            return null;
+        }
     }
 
     private Preview preview(Entry entry) {
@@ -329,7 +454,7 @@ final class WidgetPicker extends Dialog {
                     return new Preview(result, "", "generated");
                 }
             } catch (RuntimeException exception) {
-                Log.d(TAG, "widget_preview_generated_unavailable " + info.provider);
+                // Fall through to the provider layout or preview image.
             }
         }
         if (info.previewLayout != 0) {
@@ -360,7 +485,6 @@ final class WidgetPicker extends Dialog {
             Drawable drawable = drawPreview(entry, layout);
             return drawable == null ? null : new Preview(drawable, caption, origin);
         } catch (RuntimeException exception) {
-            Log.d(TAG, "widget_preview_layout_unavailable " + entry.info.provider);
             return null;
         }
     }
@@ -400,14 +524,14 @@ final class WidgetPicker extends Dialog {
 
     private final class PreviewAdapter extends BaseAdapter {
         @Override public int getCount() { return results.size(); }
-        @Override public Entry getItem(int position) { return results.get(position); }
+        @Override public Entry getItem(int position) { return results.get(position).first(); }
         @Override public long getItemId(int position) { return position; }
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
             Cell cell = convertView instanceof Cell ? (Cell) convertView : new Cell();
             Entry entry = getItem(position);
-            cell.assign(entry);
+            cell.assign(results.get(position), position);
             Preview known = previews.get(entry.info.provider);
             if (known != null) {
                 cell.show(entry, known);
@@ -424,8 +548,6 @@ final class WidgetPicker extends Dialog {
                             value = new Preview(null, "제공된 미리보기 없음", "fallback");
                         }
                         previews.put(entry.info.provider, value);
-                        Log.i(TAG, "widget_picker_preview source=" + value.origin + " provider="
-                                + entry.info.provider + " cells=" + entry.width + "x" + entry.height);
                     }
                     cell.show(entry, value);
                 });
@@ -439,6 +561,8 @@ final class WidgetPicker extends Dialog {
         private final TextView source;
         private final TextView title;
         private final TextView appName;
+        private final ImageView appIcon;
+        private final ImageView addMark;
         private final TextView size;
 
         Cell() {
@@ -446,11 +570,11 @@ final class WidgetPicker extends Dialog {
             setLayoutParams(new AbsListView.LayoutParams(-1, -2));
             setOrientation(VERTICAL);
             setPadding(dp(10), dp(10), dp(10), dp(10));
-            setBackground(PageUi.shape(activity, R.color.white, 17, R.color.line));
+            setBackground(PageUi.shape(activity, R.color.white, 20, 0));
             setScreenReaderFocusable(true);
 
             FrameLayout stage = new FrameLayout(activity);
-            stage.setBackground(PageUi.shape(activity, R.color.canvas, 11, 0));
+            stage.setBackground(PageUi.shape(activity, R.color.canvas, 12, 0));
             stage.setClipToOutline(true);
             addView(stage, new LinearLayout.LayoutParams(-1, dp(122)));
             image = new ImageView(activity);
@@ -469,11 +593,17 @@ final class WidgetPicker extends Dialog {
             LinearLayout.LayoutParams titleSize = new LinearLayout.LayoutParams(-1, -2);
             titleSize.setMargins(dp(2), dp(7), dp(2), 0);
             addView(title, titleSize);
+            LinearLayout app = new LinearLayout(activity);
+            app.setGravity(Gravity.CENTER_VERTICAL);
+            appIcon = new ImageView(activity);
+            appIcon.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            app.addView(appIcon, new LinearLayout.LayoutParams(dp(18), dp(18)));
             appName = caption("", 12, false, R.color.muted);
             appName.setSingleLine();
             appName.setEllipsize(TextUtils.TruncateAt.END);
-            appName.setPadding(dp(2), 0, dp(2), 0);
-            addView(appName);
+            appName.setPadding(dp(5), 0, dp(1), 0);
+            app.addView(appName, new LinearLayout.LayoutParams(0, -2, 1));
+            addView(app);
             LinearLayout details = new LinearLayout(activity);
             details.setGravity(Gravity.CENTER_VERTICAL);
             size = caption("", 13, true, R.color.accent);
@@ -481,7 +611,7 @@ final class WidgetPicker extends Dialog {
             size.setEllipsize(TextUtils.TruncateAt.END);
             size.setPadding(dp(2), dp(2), 0, dp(2));
             details.addView(size, new LinearLayout.LayoutParams(0, -2, 1));
-            ImageView addMark = new ImageView(activity);
+            addMark = new ImageView(activity);
             addMark.setImageResource(R.drawable.ui_add);
             addMark.setColorFilter(activity.getColor(R.color.accent));
             addMark.setPadding(dp(5), dp(5), dp(5), dp(5));
@@ -493,14 +623,38 @@ final class WidgetPicker extends Dialog {
             addView(details, bottom);
         }
 
-        void assign(Entry entry) {
+        void assign(Choice choice, int position) {
+            Entry entry = choice.first();
             setTag(entry);
-            title.setText(entry.name);
-            appName.setText(entry.appName);
-            size.setText((entry.estimated ? "약 " : "") + entry.width + " × " + entry.height + "칸");
-            size.setContentDescription((entry.estimated ? "예상 크기, " : "권장 크기, ") + "가로 "
-                    + entry.width + "칸, 세로 " + entry.height + "칸");
-            setContentDescription(entry.name + ", " + entry.appName + ", " + size.getContentDescription() + ", 추가");
+            boolean grouped = choice.items.size() > 1;
+            String label = sharedWidgetNames.contains(normalized(entry.name))
+                    ? entry.appName + " · " + entry.name : entry.name;
+            if (variants != null) {
+                String detail = entry.description.isEmpty() || normalized(entry.name).equals(normalized(entry.description))
+                        ? "모양" : entry.description;
+                label = (position + 1) + ". " + detail;
+            }
+            title.setText(label);
+            String appLabel = sharedAppNames.contains(normalized(entry.appName))
+                    ? entry.info.provider.getPackageName() : entry.appName;
+            if (grouped && !sharedAppNames.contains(normalized(entry.appName))) {
+                Set<String> dimensions = new java.util.LinkedHashSet<>();
+                for (Entry item : choice.items) {
+                    dimensions.add((item.estimated ? "약 " : "") + item.width + "×" + item.height);
+                }
+                String sizes = TextUtils.join(" · ", dimensions);
+                appLabel = sharedWidgetNames.contains(normalized(entry.name)) ? sizes : appLabel + "  ·  " + sizes;
+            }
+            appName.setText(appLabel);
+            appIcon.setImageDrawable(icon(entry));
+            String dimensions = (entry.estimated ? "약 " : "") + entry.width + " × " + entry.height + "칸";
+            String action = grouped ? "모양 " + choice.items.size() + "개" : dimensions;
+            size.setText(action);
+            size.setContentDescription(grouped ? action : (entry.estimated ? "예상 크기, " : "권장 크기, ")
+                    + "가로 " + entry.width + "칸, 세로 " + entry.height + "칸");
+            addMark.setImageResource(grouped ? R.drawable.ui_forward : R.drawable.ui_add);
+            setContentDescription(label + ", " + appLabel + ", " + size.getContentDescription()
+                    + (grouped ? ", 모양 선택" : ", 추가"));
             image.setImageDrawable(null);
             source.setText("");
         }
@@ -536,22 +690,33 @@ final class WidgetPicker extends Dialog {
         }
     }
 
+    private static final class Choice {
+        final List<Entry> items = new ArrayList<>();
+
+        Entry first() {
+            return items.get(0);
+        }
+    }
+
     private static final class Entry {
         final AppWidgetProviderInfo info;
         final String name;
         final String appName;
         final String searchKey;
+        final String description;
         final int width;
         final int height;
         final boolean estimated;
         final SizeFilter sizeFilter;
 
         Entry(AppWidgetProviderInfo info, String name, String appName, String packageName,
-              int width, int height, boolean estimated) {
+              String description, int width, int height, boolean estimated) {
             this.info = info;
             this.name = name;
             this.appName = appName;
-            this.searchKey = (name + "\n" + appName + "\n" + packageName).toLowerCase(Locale.ROOT);
+            this.description = description;
+            this.searchKey = normalized(name) + "\n" + normalized(appName) + "\n" + normalized(packageName)
+                    + "\n" + normalized(description) + "\n" + width + "x" + height + "\n" + width + "×" + height;
             this.width = width;
             this.height = height;
             this.estimated = estimated;

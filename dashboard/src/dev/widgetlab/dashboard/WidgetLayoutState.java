@@ -143,6 +143,12 @@ final class WidgetLayoutState {
                 preferences.getBoolean("show_home_edit", true), preferences.getBoolean("show_home_top", true), slots);
     }
 
+    boolean sameLayout(WidgetLayoutState other) {
+        return other != null && columns == other.columns && background == other.background
+                && gapDp == other.gapDp && showHomeEdit == other.showHomeEdit && showHomeTop == other.showHomeTop
+                && java.util.Arrays.equals(placementSnapshot(), other.placementSnapshot());
+    }
+
     boolean save(Context context) {
         StringBuilder rectangles = new StringBuilder();
         StringBuilder ids = new StringBuilder();
@@ -320,8 +326,16 @@ final class WidgetLayoutState {
     }
 
     static String label(Context context, AppWidgetProviderInfo info) {
-        String name = info.loadLabel(context.getPackageManager());
-        return name == null || name.trim().isEmpty() ? info.provider.getShortClassName() : name;
+        String name;
+        try {
+            name = info.loadLabel(context.getPackageManager());
+        } catch (RuntimeException missing) {
+            name = null;
+        }
+        if (name == null || name.trim().isEmpty()) return info.provider.getShortClassName();
+        String clean = name.replaceAll("[\\p{Cc}\\p{Cf}]", "").trim();
+        if (clean.isEmpty()) return info.provider.getShortClassName();
+        return clean.substring(0, Math.min(128, clean.length()));
     }
 }
 

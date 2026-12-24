@@ -49,8 +49,17 @@ public final class HomeSyncService extends Service {
 
     private static HomeSyncService running;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService files = Executors.newSingleThreadExecutor();
+    // Serialise writes and revocations even if the user quickly stops and restarts syncing.
+    private static final ExecutorService files = Executors.newSingleThreadExecutor();
+    private static final Set<Runnable> observers = new HashSet<>();
+    private static boolean starting;
+    private static boolean failed;
+    private static long lastPublished;
+    private int retries;
+    private final Runnable recover = this::retryPublish;
     private final Map<Float, Map<Integer, HomeFrame>> frames = new HashMap<>();
+    // Only expose completed publications to the editor. The working map may be mid-batch.
+    private final Map<Float, Map<Integer, HomeFrame>> published = new HashMap<>();
     private final Map<Float, Map<Integer, WidgetRenderSize>> attemptedSizes = new HashMap<>();
     private final Map<Integer, Runnable> settle = new HashMap<>();
     private final Set<Integer> changed = new HashSet<>();
@@ -77,6 +86,8 @@ public final class HomeSyncService extends Service {
     private String inlineLauncher;
     private Set<Uri> displayedImages = Collections.emptySet();
     private boolean encoding;
+    private boolean continuingBatch;
+    private boolean captureFailed;
     private boolean redraw = true;
     private int layoutVersion;
     private boolean resetScroll;
@@ -105,16 +116,73 @@ public final class HomeSyncService extends Service {
         return running != null;
     }
 
+    static void observe(Runnable listener) {
+        observers.add(listener);
+    }
+
+    static void unobserve(Runnable listener) {
+        observers.remove(listener);
+    }
+
+    private static void signal() {
+        for (Runnable observer : new ArrayList<>(observers)) observer.run();
+    }
+
+    static String status(Context context) {
+        if (failed) return "갱신 확인 필요";
+        if (starting) return "연결 중";
+        if (HomePublisher.homeIds(context).length == 0) return "홈에 추가";
+        if (running == null) return "갱신 꺼짐";
+        return lastPublished == 0 ? "홈 반영 중" : "자동 갱신 중";
+    }
+
+    static long lastPublished() {
+        return lastPublished;
+    }
+
+    static boolean hasProblem() {
+        return failed;
+    }
+
+    static void refresh(Context context) {
+        if (running == null) {
+            enable(context, false);
+            return;
+        }
+        running.retries = 0;
+        running.main.removeCallbacks(running.recover);
+        running.attemptedSizes.clear();
+        homeLayoutChanged();
+    }
+
+    private void retryPublish() {
+        if (this != running) return;
+        attemptedSizes.clear();
+        redraw = true;
+        schedule();
+    }
+
+    private void reportFailure() {
+        failed = true;
+        signal();
+        if (retries < 3 && !main.hasCallbacks(recover)) {
+            main.postDelayed(recover, 1500L << retries++);
+        }
+    }
+
     static boolean wasEnabled(Context context) {
         return settings(context).contains(MODE_KEY);
     }
 
     static void resumeIfEnabled(Context context) {
-        if (!isRunning() && wasEnabled(context) && HomePublisher.homeIds(context).length > 0) {
+        if (!isRunning() && !starting && wasEnabled(context) && HomePublisher.homeIds(context).length > 0) {
             try {
                 context.startForegroundService(new Intent(context, HomeSyncService.class));
+                starting = true;
+                signal();
             } catch (RuntimeException error) {
-                Log.i("WidgetLab", "home_resume_requires_foreground");
+                failed = true;
+                signal();
             }
         }
     }
@@ -128,38 +196,66 @@ public final class HomeSyncService extends Service {
         try {
             context.startForegroundService(new Intent(context, HomeSyncService.class)
                     .putExtra(WAIT_FOR_PIN, waitForPin));
+            starting = running == null;
+            failed = false;
+            signal();
         } catch (RuntimeException error) {
-            preferences.edit().putString(MODE_KEY, previous).commit();
+            preferences.edit().putString(MODE_KEY, previous).apply();
             throw error;
         }
     }
 
     static void disable(Context context) {
         settings(context).edit().remove(MODE_KEY).apply();
-        if (running != null) running.main.removeCallbacksAndMessages(null);
+        if (running != null) {
+            running.main.removeCallbacksAndMessages(null);
+            running = null;
+        }
+        starting = false;
+        failed = false;
+        lastPublished = 0;
         context.stopService(new Intent(context, HomeSyncService.class));
         HomePublisher.showNotice(context, context.getString(R.string.home_sync_enable));
-        new HomeFrameStore(context).share(null, Collections.emptySet());
+        HomeFrameStore store = new HomeFrameStore(context.getApplicationContext());
+        files.execute(() -> {
+            store.share(null, Collections.emptySet());
+            store.clear();
+        });
+        signal();
     }
 
     static boolean homeLayoutChanged() {
         if (running == null) return false;
         running.layoutVersion++;
+        running.continuingBatch = false;
         running.redraw = true;
         running.schedule();
         return true;
     }
 
-    static Map<Integer, Bitmap> editingFrames(float width) {
-        Map<Integer, Bitmap> frames = new HashMap<>();
-        if (running != null) {
-            Map<Integer, HomeFrame> variant = running.frames.getOrDefault(width, Collections.emptyMap());
-            for (Map.Entry<Integer, HomeFrame> entry : variant.entrySet()) {
-                Bitmap bitmap = running.store.editBitmap(entry.getValue());
-                if (bitmap != null) frames.put(entry.getKey(), bitmap);
-            }
+    static HomeFrame publishedFrame(float width, int id, WidgetRenderSize requested) {
+        HomeSyncService service = running;
+        if (service == null) return null;
+        HomeFrame result = service.published.getOrDefault(width, Collections.emptyMap()).get(id);
+        return result != null && requested.matches(result.size) ? result : null;
+    }
+
+    static void readPublished(HomeFrame frame, java.util.function.Consumer<Bitmap> ready) {
+        HomeSyncService service = running;
+        if (service == null) {
+            ready.accept(null);
+            return;
         }
-        return frames;
+        files.execute(() -> {
+            Bitmap decoded;
+            try {
+                decoded = service.store.editBitmap(frame);
+            } catch (RuntimeException unavailable) {
+                decoded = null;
+            }
+            Bitmap bitmap = decoded;
+            service.main.post(() -> ready.accept(service == running ? bitmap : null));
+        });
     }
 
     static void scrollHomeToTop(int id) {
@@ -173,7 +269,8 @@ public final class HomeSyncService extends Service {
     static boolean runHomeControl(int id, float width, String key) {
         HomeSyncService service = running;
         if (service == null) return false;
-        HomeFrame frame = service.frames.getOrDefault(width, Collections.emptyMap()).get(id);
+        // The action belongs to the frame the launcher received, not an in-flight resize.
+        HomeFrame frame = service.published.getOrDefault(width, Collections.emptyMap()).get(id);
         if (frame == null || !frame.hasAction(key)) return false;
         long now = SystemClock.elapsedRealtime();
         if (id == service.lastClickId && key.equals(service.lastClickKey) && now - service.lastClickTime < 230) {
@@ -182,9 +279,9 @@ public final class HomeSyncService extends Service {
         LiveWidgetView view = service.session.viewFor(id, service.manager.getAppWidgetInfo(id));
         if (view == null) return false;
         view = view.forHomeRendering();
-        view.layoutForHome(frame.size.content);
+        view.layoutForHome(frame.layoutSize);
         View target = WidgetControls.findCurrent(view, key);
-        if (target == null || !target.performClick()) {
+        if (!WidgetControls.perform(target)) {
             service.markChanged(id);
             return false;
         }
@@ -193,7 +290,6 @@ public final class HomeSyncService extends Service {
         service.lastClickTime = now;
         service.markChanged(id);
         service.requestSettledFrame(id);
-        Log.i("WidgetLab", "home_control_dispatched id=" + id);
         return true;
     }
 
@@ -222,6 +318,7 @@ public final class HomeSyncService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        starting = false;
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             disable(this);
             return START_NOT_STICKY;
@@ -234,25 +331,30 @@ public final class HomeSyncService extends Service {
         }
         hadHome = homePresent;
         waitForPinUntil = waiting ? SystemClock.elapsedRealtime() + PIN_TIMEOUT_MS : 0;
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(47, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        } else {
-            startForeground(47, notification());
-        }
-        if (running != this) resetScroll = true;
-        running = this;
         try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(47, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(47, notification());
+            }
             session.subscribe(providerUpdates);
-        } catch (RuntimeException error) {
-            Log.w("WidgetLab", "home_listener_start_failed", error);
+        } catch (RuntimeException unavailable) {
+            failed = true;
+            signal();
             HomePublisher.showNotice(this, getString(R.string.widget_setup));
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (running != this) {
+            resetScroll = true;
+            lastPublished = 0;
+        }
+        running = this;
+        failed = false;
+        signal();
         schedule();
         scheduleMinute();
         if (waiting) main.postDelayed(this::schedule, PIN_TIMEOUT_MS);
-        Log.i("WidgetLab", "home_grid_sync_started");
         return START_STICKY;
     }
 
@@ -299,12 +401,20 @@ public final class HomeSyncService extends Service {
     }
 
     private void publishLatest() {
+        try {
+            collectFrames();
+        } catch (RuntimeException unavailable) {
+            encoding = false;
+            reportFailure();
+        }
+    }
+
+    private void collectFrames() {
         if (encoding || running != this || !wasEnabled(this)) return;
         int[] instances = HomePublisher.homeIds(this);
         if (instances.length == 0) {
             if (hadHome || SystemClock.elapsedRealtime() >= waitForPinUntil) {
-                settings(this).edit().remove(MODE_KEY).apply();
-                stopSelf();
+                disable(this);
             }
             return;
         }
@@ -321,11 +431,18 @@ public final class HomeSyncService extends Service {
             launcher = hostPackage;
             inlineLauncher = null;
             frames.clear();
+            published.clear();
             attemptedSizes.clear();
             redraw = true;
         }
-        Set<Integer> dirty = new HashSet<>(changed);
-        changed.clear();
+        // Finish the current pass before consuming new events, so a frequently changing first
+        // widget cannot prevent the last widget on a long page from ever getting a turn.
+        Set<Integer> dirty = continuingBatch ? Collections.emptySet() : new HashSet<>(changed);
+        if (!continuingBatch) {
+            changed.clear();
+            captureFailed = false;
+        }
+        continuingBatch = false;
         Set<Float> widths = HomePublisher.viewportWidths(this, instances);
         Set<Integer> present = new HashSet<>();
         for (WidgetLayoutState.Slot slot : layout.slots) present.add(slot.id);
@@ -344,6 +461,7 @@ public final class HomeSyncService extends Service {
         List<Capture> batch = new ArrayList<>();
         int pixels = 0;
         boolean deferred = false;
+        long deadline = SystemClock.uptimeMillis() + 32;
         float density = getResources().getDisplayMetrics().density;
         for (WidgetLayoutState.Slot slot : layout.slots) {
             AppWidgetProviderInfo info = manager.getAppWidgetInfo(slot.id);
@@ -352,7 +470,8 @@ public final class HomeSyncService extends Service {
             try {
                 canonical = session.viewFor(slot.id, info);
             } catch (RuntimeException error) {
-                Log.w("WidgetLab", "home_widget_attach_failed id=" + slot.id, error);
+                captureFailed = true;
+                Log.w("GetPage", "home_widget_attach_failed");
                 continue;
             }
             Map<Float, WidgetRenderSize> sizes = new LinkedHashMap<>();
@@ -374,7 +493,8 @@ public final class HomeSyncService extends Service {
                 int estimate = (int) Math.min(LiveWidgetView.MAX_FRAME_PIXELS,
                         (double) Math.round(size.display.getWidth() * density)
                                 * Math.round(size.display.getHeight() * density));
-                if (canonical != null && pixels + estimate > MAX_BATCH_PIXELS) {
+                if (canonical != null && !batch.isEmpty()
+                        && (pixels + estimate > MAX_BATCH_PIXELS || SystemClock.uptimeMillis() >= deadline)) {
                     deferred = true;
                     continue;
                 }
@@ -387,19 +507,23 @@ public final class HomeSyncService extends Service {
                 try {
                     if (view == null) view = canonical.forHomeRendering();
                     LiveWidgetView.Preview preview = view.renderPreview(size, LiveWidgetView.MAX_FRAME_PIXELS);
-                    if (view.needsVisualPoll()) dynamicViews.add(slot.id);
+                    if ((preview == null || preview.motion == null) && view.needsVisualPoll()) dynamicViews.add(slot.id);
                     if (preview != null) {
                         batch.add(new Capture(width, slot.id, size, preview));
                         pixels += preview.bitmap.getWidth() * preview.bitmap.getHeight();
+                    } else {
+                        captureFailed = true;
                     }
                 } catch (RuntimeException error) {
-                    Log.w("WidgetLab", "home_widget_capture_failed id=" + slot.id, error);
+                    captureFailed = true;
+                    Log.w("GetPage", "home_widget_capture_failed");
                 }
             }
         }
 
         if (batch.isEmpty()) {
-            if (redraw) send(instances, layout, labels, hostPackage);
+            if (redraw || captureFailed) send(instances, layout, labels, hostPackage);
+            if (!changed.isEmpty()) schedule();
             return;
         }
         boolean more = deferred;
@@ -412,26 +536,37 @@ public final class HomeSyncService extends Service {
                 try {
                     capture.stored = store.store(capture.size, capture.preview, useFiles, inlinePixels);
                 } catch (RuntimeException error) {
-                    Log.w("WidgetLab", "home_frame_encode_failed id=" + capture.id, error);
+                    Log.w("GetPage", "home_frame_encode_failed");
                 }
             }
             main.post(() -> {
                 encoding = false;
                 if (running != this || !wasEnabled(this)) return;
+                if (version != layoutVersion) {
+                    attemptedSizes.clear();
+                    schedule();
+                    return;
+                }
                 for (Capture capture : batch) {
-                    if (capture.stored == null) continue;
+                    if (capture.stored == null) {
+                        captureFailed = true;
+                        continue;
+                    }
                     Map<Integer, HomeFrame> variant = frames.computeIfAbsent(capture.width, ignored -> new HashMap<>());
-                    if (capture.stored.sameContent(variant.get(capture.id))) continue;
+                    HomeFrame visible = published.getOrDefault(capture.width, Collections.emptyMap()).get(capture.id);
+                    if (capture.stored.sameContent(variant.get(capture.id), visible != null && visible.motion != null)) continue;
                     variant.put(capture.id, capture.stored);
                     redraw = true;
-                    Log.i("WidgetLab", "home_frame_ready id=" + capture.id + " widthDp=" + capture.width
-                            + " pixels=" + capture.stored.pixelsWide + "x" + capture.stored.pixelsHigh
-                            + " scale=" + capture.size.scale
-                            + " zoom=" + capture.size.zoom
-                            + " uri=" + (capture.stored.image != null));
                 }
-                if (redraw && version == layoutVersion) send(instances, layout, labels, hostPackage);
-                if (more || version != layoutVersion || !changed.isEmpty()) schedule();
+                if (more) {
+                    // Yield to input between captures. Only deliver a complete page to the launcher.
+                    continuingBatch = true;
+                    main.removeCallbacks(publish);
+                    main.postDelayed(publish, 16);
+                    return;
+                }
+                if (redraw || captureFailed) send(instances, layout, labels, hostPackage);
+                if (!changed.isEmpty()) schedule();
             });
         });
     }
@@ -443,8 +578,12 @@ public final class HomeSyncService extends Service {
         }
         try {
             store.share(hostPackage, images);
-        } catch (SecurityException error) {
-            Log.w("WidgetLab", "home_frame_share_unavailable", error);
+        } catch (RuntimeException error) {
+            if (Objects.equals(hostPackage, inlineLauncher)) {
+                reportFailure();
+                return;
+            }
+            Log.w("GetPage", "home_frame_share_unavailable");
             inlineLauncher = hostPackage;
             frames.clear();
             attemptedSizes.clear();
@@ -454,23 +593,53 @@ public final class HomeSyncService extends Service {
         try {
             Set<Integer> currentHomes = new HashSet<>();
             for (int id : instances) currentHomes.add(id);
-            for (int id : homeTopRequests) {
-                if (!currentHomes.contains(id)) continue;
-                // A fresh ListView starts at the top even when the launcher uses size variants.
-                if (!alternateHomeLayouts.add(id)) alternateHomeLayouts.remove(id);
-                Log.i("WidgetLab", "home_scroll_reset id=" + id);
-            }
-            homeTopRequests.clear();
             alternateHomeLayouts.retainAll(currentHomes);
-            HomePublisher.publish(this, instances, layout, frames, labels, resetScroll, alternateHomeLayouts);
+            int anchor = SystemClock.elapsedRealtime() - lastClickTime < 4_000 ? lastClickId : 0;
+            Set<Integer> motion = HomePublisher.publish(this, instances, layout, frames, labels,
+                    resetScroll, alternateHomeLayouts, homeTopRequests, anchor);
+            homeTopRequests.clear();
+            published.clear();
+            for (Map.Entry<Float, Map<Integer, HomeFrame>> variant : frames.entrySet()) {
+                Map<Integer, HomeFrame> visible = new HashMap<>();
+                for (Map.Entry<Integer, HomeFrame> entry : variant.getValue().entrySet()) {
+                    HomeFrame frame = entry.getValue();
+                    if (frame.motion != null && !motion.contains(entry.getKey())) dynamicViews.add(entry.getKey());
+                    visible.put(entry.getKey(), motion.contains(entry.getKey()) ? frame : frame.still());
+                }
+                published.put(variant.getKey(), visible);
+            }
+            dynamicViews.removeAll(motion);
             resetScroll = false;
             redraw = false;
+            boolean incomplete = captureFailed;
+            for (float width : HomePublisher.viewportWidths(this, instances)) {
+                Map<Integer, HomeFrame> published = frames.getOrDefault(width, Collections.emptyMap());
+                GridGeometry grid = new GridGeometry(width, layout.columns, layout.gapDp);
+                for (WidgetLayoutState.Slot slot : layout.slots) {
+                    HomeFrame frame = published.get(slot.id);
+                    if (frame == null || !new WidgetRenderSize(grid.size(slot.width, slot.height),
+                            slot.contentScale, slot.zoom).matches(frame.size)) {
+                        incomplete = true;
+                        break;
+                    }
+                }
+            }
+            if (incomplete) {
+                reportFailure();
+            } else {
+                lastPublished = System.currentTimeMillis();
+                retries = 0;
+                failed = false;
+                main.removeCallbacks(recover);
+                signal();
+            }
             Set<Uri> keep = new HashSet<>(displayedImages);
             keep.addAll(images);
             displayedImages = images;
             files.execute(() -> store.prune(keep));
         } catch (RuntimeException error) {
-            Log.w("WidgetLab", "home_grid_publish_failed", error);
+            Log.w("GetPage", "home_grid_publish_failed");
+            reportFailure();
         }
     }
 
@@ -506,8 +675,11 @@ public final class HomeSyncService extends Service {
         main.removeCallbacksAndMessages(null);
         unregisterReceiver(displayEvents);
         session.unsubscribe(providerUpdates);
-        if (running == this) running = null;
-        files.shutdown();
+        if (running == this) {
+            running = null;
+            lastPublished = 0;
+        }
+        signal();
         super.onDestroy();
     }
 }

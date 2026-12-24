@@ -34,21 +34,27 @@ final class LiveWidgetView extends AppWidgetHostView {
         final String accessibilityText;
         final WidgetControls.Target primary;
         final List<WidgetControls.Target> controls;
-        final WidgetScreenFit.Result screenFit;
+        final SizeF layoutSize;
+        final int appliedZoom;
+        final WidgetMotion motion;
 
-        Preview(Bitmap bitmap, String accessibilityText, WidgetControls.Actions actions, WidgetScreenFit.Result screenFit) {
+        Preview(Bitmap bitmap, String accessibilityText, WidgetControls.Actions actions, SizeF layoutSize,
+                int appliedZoom, WidgetMotion motion) {
             this.bitmap = bitmap;
             this.accessibilityText = accessibilityText;
             this.primary = actions.primary;
             this.controls = actions.controls;
-            this.screenFit = screenFit;
+            this.layoutSize = layoutSize;
+            this.appliedZoom = appliedZoom;
+            this.motion = motion;
         }
     }
 
     private RemoteViews latest;
+    private WidgetMotion playback;
+    private View playbackRoot;
     private View errorView;
     private Runnable onDelivery;
-    private int deliveries;
     private List<SizeF> optionsSizes = Collections.emptyList();
 
     LiveWidgetView(Context context) {
@@ -66,11 +72,8 @@ final class LiveWidgetView extends AppWidgetHostView {
     public void updateAppWidget(RemoteViews views) {
         super.updateAppWidget(views);
         latest = views;
-        if (views != null && onDelivery != null) {
-            deliveries++;
-            Log.i("WidgetLab", "provider_delivery id=" + getAppWidgetId() + " count=" + deliveries
-                    + " rendered=" + hasContent());
-        }
+        playbackRoot = null;
+        playback = null;
         if (onDelivery != null) onDelivery.run();
     }
 
@@ -116,7 +119,7 @@ final class LiveWidgetView extends AppWidgetHostView {
             updateAppWidgetOptions(options);
             optionsSizes = new ArrayList<>(sizes);
         } catch (RuntimeException exception) {
-            Log.w("WidgetLab", "size_delivery_failed id=" + getAppWidgetId(), exception);
+            Log.w("GetPage", "size_delivery_failed");
         }
     }
 
@@ -153,11 +156,49 @@ final class LiveWidgetView extends AppWidgetHostView {
         return hasVisualUpdates(this);
     }
 
+    WidgetMotion motion() {
+        if (!hasContent()) return null;
+        if (playbackRoot != getChildAt(0)) {
+            playbackRoot = getChildAt(0);
+            playback = WidgetMotion.inspect(this, latest);
+        }
+        return playback;
+    }
+
+    // Probe the editing limit separately from the requested zoom. A widget saved at
+    // 100% must still be able to report (for example) a safe maximum of 131%.
+    int maximumZoom(WidgetRenderSize probe) {
+        if (!hasContent()) return 0;
+        int width = getWidth(), height = getHeight();
+        try {
+            layoutForHome(probe.content);
+            if (!hasContent()) return 0;
+            WidgetScreenFit fit = WidgetScreenFit.measure(this, probe);
+            if (!fit.artwork) return fit.percent;
+            // Image-only widgets require the same full-resolution gutters and hit boxes
+            // as the published frame. The probe is private and is never sent to Home.
+            Preview preview = paintPreview(probe, MAX_FRAME_PIXELS, fit, true);
+            if (preview == null) return 0;
+            int maximum = preview.appliedZoom;
+            preview.bitmap.recycle();
+            return maximum;
+        } finally {
+            // The host is shared with Home. Do not leave its view at the probe size.
+            if (width > 0 && height > 0 && (getWidth() != width || getHeight() != height)) {
+                measureFrame(width, height);
+                prepareTextForDraw(this);
+            }
+        }
+    }
+
     Preview renderPreview(WidgetRenderSize size, int maxPixels) {
         if (!hasContent()) return null;
         layoutForHome(size.content);
         if (!hasContent()) return null;
+        return paintPreview(size, maxPixels, WidgetScreenFit.measure(this, size), false);
+    }
 
+    private Preview paintPreview(WidgetRenderSize size, int maxPixels, WidgetScreenFit fit, boolean probe) {
         float density = getResources().getDisplayMetrics().density;
         int width = Math.max(1, Math.round(size.display.getWidth() * density));
         int height = Math.max(1, Math.round(size.display.getHeight() * density));
@@ -165,7 +206,7 @@ final class LiveWidgetView extends AppWidgetHostView {
                 Math.sqrt(maxPixels / (double) width / height))));
         try {
             StringBuilder text = new StringBuilder();
-            appendPreviewText(this, text);
+            if (!probe) appendPreviewText(this, text);
             int pixelWidth = Math.max(1, Math.round(width * scale));
             int pixelHeight = Math.max(1, Math.round(height * scale));
             Bitmap bitmap = Bitmap.createBitmap(pixelWidth, pixelHeight, Bitmap.Config.ARGB_8888);
@@ -176,11 +217,15 @@ final class LiveWidgetView extends AppWidgetHostView {
             draw(canvas);
             canvas.restore();
             WidgetControls.Actions actions = WidgetControls.capture(this, zoom);
-            roundFrame(canvas, bitmap, getResources().getDimension(R.dimen.widget_corner_radius) * scale);
-            WidgetScreenFit.Result screenFit = WidgetScreenFit.enlarge(bitmap, size.zoom, actions);
-            return new Preview(bitmap, text.toString(), actions, screenFit);
+            float radius = getResources().getDimension(R.dimen.widget_corner_radius) * scale;
+            int applied = fit.percent;
+            if (fit.monthGrid) applied = WidgetArtworkFit.enlargeMonth(bitmap, size.zoom, actions, radius, probe);
+            else if (fit.artwork) applied = WidgetArtworkFit.enlarge(bitmap, size.zoom, actions, radius);
+            if (!probe) roundFrame(canvas, bitmap, radius);
+            WidgetMotion motion = !probe && size.scale == 100 && size.zoom == 100 ? motion() : null;
+            return new Preview(bitmap, text.toString(), actions, fit.layout, applied, motion);
         } catch (RuntimeException exception) {
-            Log.w("WidgetLab", "preview_draw_failed id=" + getAppWidgetId(), exception);
+            Log.w("GetPage", "preview_draw_failed");
             return null;
         }
     }

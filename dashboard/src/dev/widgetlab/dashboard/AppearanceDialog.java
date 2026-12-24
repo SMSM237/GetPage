@@ -190,7 +190,7 @@ final class AppearanceDialog {
 
     private void setColumns(int columns) {
         this.columns = Math.max(1, Math.min(columns, WidgetLayoutState.MAX_COLUMNS));
-        count.setText("가로 " + this.columns + "열");
+        count.setText(activity.getString(R.string.grid_columns, this.columns));
         minus.setEnabled(this.columns > 1);
         plus.setEnabled(this.columns < WidgetLayoutState.MAX_COLUMNS);
         updateSample();
@@ -199,9 +199,9 @@ final class AppearanceDialog {
     private void updateSample() {
         if (opacity == null) return;
         String spacing = gap.getProgress() + " dp";
-        gapValue.setText("위젯 간격 " + spacing);
+        gapValue.setText(activity.getString(R.string.grid_spacing, spacing));
         gap.setStateDescription(spacing);
-        percent.setText("불투명도 " + opacity.getProgress() + "%");
+        percent.setText(activity.getString(R.string.background_opacity, opacity.getProgress()));
         opacity.setStateDescription(opacity.getProgress() + "%");
         Integer color = readColor();
         if (color != null) {
@@ -302,6 +302,8 @@ final class AppearanceDialog {
             outline = context.getColor(R.color.line);
         }
 
+        private GridGeometry grid;
+
         @Override
         protected void onDraw(Canvas canvas) {
             int square = dp(12);
@@ -312,7 +314,7 @@ final class AppearanceDialog {
                 }
             }
             canvas.drawColor(background);
-            GridGeometry grid = new GridGeometry(getWidth(), columns, dp(gap.getProgress()));
+            grid = GridGeometry.reuse(grid, getWidth(), columns, dp(gap.getProgress()));
             float cardHeight = (getHeight() - grid.gap) / 2f;
             float radius = Math.min(dp(7), Math.min(grid.span(1), cardHeight) / 2f);
             for (int column = 0; column < columns; column++) {

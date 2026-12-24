@@ -13,6 +13,12 @@ final class GridGeometry {
         step = (width + gap) / columns;
     }
 
+    static GridGeometry reuse(GridGeometry old, float width, int columns, float requestedGap) {
+        float effective = Math.min(requestedGap, width / (2 * columns - 1));
+        if (old != null && old.gap == effective && old.step == (width + effective) / columns) return old;
+        return new GridGeometry(width, columns, requestedGap);
+    }
+
     float start(int index) {
         return index * step;
     }

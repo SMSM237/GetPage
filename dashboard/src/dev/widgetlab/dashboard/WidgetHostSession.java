@@ -20,7 +20,6 @@ final class WidgetHostSession {
     }
 
     private static final int HOST_ID = 47;
-    private static WidgetHostSession instance;
 
     final AppWidgetHost host;
     private final Context context;
@@ -28,13 +27,10 @@ final class WidgetHostSession {
     private final Set<Listener> listeners = new LinkedHashSet<>();
 
     static WidgetHostSession get(Context context) {
-        if (instance == null) {
-            instance = new WidgetHostSession(context.getApplicationContext());
-        }
-        return instance;
+        return ((GetPageApp) context.getApplicationContext()).widgets();
     }
 
-    private WidgetHostSession(Context app) {
+    WidgetHostSession(GetPageApp app) {
         context = new ContextThemeWrapper(app, R.style.DashboardTheme);
         host = new AppWidgetHost(app, HOST_ID) {
             @Override
@@ -67,7 +63,11 @@ final class WidgetHostSession {
 
     void unsubscribe(Listener listener) {
         if (listeners.remove(listener) && listeners.isEmpty()) {
-            host.stopListening();
+            try {
+                host.stopListening();
+            } catch (RuntimeException unavailable) {
+                Log.w("GetPage", "widget_listener_unavailable");
+            }
         }
     }
 
@@ -77,7 +77,12 @@ final class WidgetHostSession {
         }
         LiveWidgetView view = views.get(id);
         if (view == null) {
-            view = (LiveWidgetView) host.createView(context, id, info);
+            try {
+                view = (LiveWidgetView) host.createView(context, id, info);
+            } catch (RuntimeException unavailable) {
+                Log.w("GetPage", "widget_view_unavailable");
+                return null;
+            }
             if (view != null) {
                 views.put(id, view);
             }
@@ -90,7 +95,7 @@ final class WidgetHostSession {
         try {
             host.deleteAppWidgetId(id);
         } catch (RuntimeException error) {
-            Log.w("WidgetLab", "widget_release_failed id=" + id, error);
+            Log.w("GetPage", "widget_release_failed");
         }
     }
 

@@ -8,6 +8,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+@android.annotation.SuppressLint("ViewConstructor") // Programmatic view with required action callbacks.
 final class WidgetActions extends LinearLayout {
     private final TextView name;
     private final TextView dimensions;
@@ -43,7 +44,7 @@ final class WidgetActions extends LinearLayout {
 
     void showWidget(String label, int width, int height, boolean canConfigure) {
         name.setText(label);
-        dimensions.setText(width + " × " + height + "칸");
+        dimensions.setText(getContext().getString(R.string.widget_dimensions, width, height));
         settings.setVisibility(canConfigure ? VISIBLE : GONE);
         setVisibility(VISIBLE);
     }

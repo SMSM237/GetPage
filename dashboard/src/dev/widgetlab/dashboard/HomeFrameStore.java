@@ -22,7 +22,7 @@ import java.util.Objects;
 import java.util.Set;
 
 final class HomeFrameStore {
-    private static final long RETENTION_MS = 15 * 60_000L;
+    private static final long RETENTION_MS = 2 * 60_000L;
     private static final int READ_GRANT = Intent.FLAG_GRANT_READ_URI_PERMISSION;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
     private final Context context;
@@ -61,7 +61,7 @@ final class HomeFrameStore {
                 }
                 return new HomeFrame(size, preview, uri(context, key), null);
             } catch (IOException | NoSuchAlgorithmException error) {
-                Log.w("WidgetLab", "home_frame_storage_failed", error);
+                Log.w("GetPage", "home_frame_storage_failed");
             }
         }
         Bitmap bitmap = preview.bitmap;
@@ -78,7 +78,8 @@ final class HomeFrameStore {
         File file = file(context, frame.image);
         if (file == null) return null;
         BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = frame.pixelsWide > 1300 || frame.pixelsHigh > 1300 ? 2 : 1;
+        // The editor lazily decodes visible tiles only. Use the same pixels the launcher received.
+        options.inScaled = false;
         return BitmapFactory.decodeFile(file.getPath(), options);
     }
 
@@ -93,7 +94,7 @@ final class HomeFrameStore {
                         try {
                             context.revokeUriPermission(previous, fileUri(file), READ_GRANT);
                         } catch (RuntimeException error) {
-                            Log.d("WidgetLab", "home_frame_revoke_deferred", error);
+                            Log.d("GetPage", "home_frame_revoke_deferred");
                         }
                     }
                 }
@@ -104,20 +105,27 @@ final class HomeFrameStore {
         for (Uri uri : images) context.grantUriPermission(home, uri, READ_GRANT);
     }
 
+    void clear() {
+        prune(java.util.Collections.emptySet(), Long.MAX_VALUE);
+    }
+
     void prune(Set<Uri> retained) {
+        prune(retained, System.currentTimeMillis() - RETENTION_MS);
+    }
+
+    private void prune(Set<Uri> retained, long expiration) {
         File[] files = directory(context).listFiles();
         if (files == null) return;
-        long expiration = System.currentTimeMillis() - RETENTION_MS;
         for (File file : files) {
             if (!file.getName().matches("[0-9a-f]{64}\\.png") || file.lastModified() > expiration) continue;
             Uri uri = fileUri(file);
             if (retained.contains(uri)) continue;
             try {
                 context.revokeUriPermission(uri, READ_GRANT);
-                if (!file.delete()) Log.d("WidgetLab", "home_frame_prune_deferred");
             } catch (RuntimeException error) {
-                Log.d("WidgetLab", "home_frame_prune_deferred", error);
+                Log.d("GetPage", "home_frame_revoke_deferred");
             }
+            if (!file.delete()) Log.w("GetPage", "home_frame_prune_deferred");
         }
     }
 
@@ -131,9 +139,12 @@ final class HomeFrameStore {
     }
 
     static File file(Context context, Uri uri) {
+        if (uri == null || !"content".equals(uri.getScheme())
+                || uri.getQuery() != null || uri.getFragment() != null) return null;
         List<String> path = uri.getPathSegments();
         if (context == null || !Objects.equals(context.getPackageName() + ".frames", uri.getAuthority())
                 || path.size() != 2 || !"frame".equals(path.get(0)) || !path.get(1).matches("[0-9a-f]{64}")) return null;
+        if (!uri(context, path.get(1)).equals(uri)) return null;
         return new File(directory(context), path.get(1) + ".png");
     }
 

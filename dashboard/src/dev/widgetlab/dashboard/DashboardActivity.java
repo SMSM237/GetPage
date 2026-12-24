@@ -30,7 +30,19 @@ import java.util.ArrayList;
 import java.util.Collections;
 
 public final class DashboardActivity extends Activity implements GridEditorView.Events {
+    static final String HOME_SETTINGS = "dev.widgetlab.dashboard.HOME_SETTINGS";
     private static final int REQUEST_BIND = 30;
+    private final java.util.ArrayDeque<WidgetLayoutState> history = new java.util.ArrayDeque<>();
+    private final Runnable refreshStatus = this::refreshHomePreview;
+    private FrameLayout gridArea;
+    private float previewWidth;
+    private Button homeStatus;
+    private View undo;
+    private View boardHeader;
+    private View top;
+    private LinearLayout commands;
+    private TextView homeDetail;
+    private AlertDialog settingsDialog;
     private static final int REQUEST_CONFIGURE = 31;
     private static final int REQUEST_RECONFIGURE = 32;
     private AppWidgetManager manager;
@@ -59,24 +71,22 @@ public final class DashboardActivity extends Activity implements GridEditorView.
         if (saved != null) {
             pendingId = saved.getInt("pending");
             selected = saved.getInt("selected");
-        } else {
-            for (int id : host.getAppWidgetIds()) {
-                if (layout.find(id) == null) session.delete(id);
-            }
         }
         buildScreen();
-        showGrid();
+        // Bind the grid once, in onResume after the host is listening.
         acknowledgeHomeConfiguration(getIntent());
+        if (saved == null) openRequestedSettings(getIntent());
         if (saved != null) scroll.post(() -> scroll.scrollTo(0, saved.getInt("scroll")));
     }
 
     @Override
     protected void onStart() {
         super.onStart();
+        HomeSyncService.observe(refreshStatus);
         try {
             session.subscribe(providerUpdates);
         } catch (RuntimeException error) {
-            Log.w("WidgetLab", "dashboard_listen_failed", error);
+            Log.w("GetPage", "dashboard_listen_failed");
             tell("Android 위젯에 연결하지 못했습니다.");
         }
     }
@@ -85,7 +95,9 @@ public final class DashboardActivity extends Activity implements GridEditorView.
     protected void onResume() {
         super.onResume();
         HomeSyncService.resumeIfEnabled(this);
-        layout = WidgetLayoutState.read(this);
+        WidgetLayoutState current = WidgetLayoutState.read(this);
+        if (!layout.sameLayout(current)) history.clear();
+        layout = current;
         showGrid();
     }
 
@@ -93,12 +105,15 @@ public final class DashboardActivity extends Activity implements GridEditorView.
     protected void onStop() {
         grid.detachWidgets();
         session.unsubscribe(providerUpdates);
+        HomeSyncService.unobserve(refreshStatus);
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
         grid.detachWidgets();
+        if (settingsDialog != null) settingsDialog.dismiss();
+        if (isFinishing() && pendingId > 0) session.delete(pendingId);
         super.onDestroy();
     }
 
@@ -115,6 +130,14 @@ public final class DashboardActivity extends Activity implements GridEditorView.
         super.onNewIntent(intent);
         setIntent(intent);
         acknowledgeHomeConfiguration(intent);
+        openRequestedSettings(intent);
+    }
+
+    private void openRequestedSettings(Intent intent) {
+        if (intent == null || !HOME_SETTINGS.equals(intent.getAction())) return;
+        scroll.post(() -> {
+            if (!isFinishing() && !isDestroyed() && !layout.slots.isEmpty()) homeSettings();
+        });
     }
 
     private void acknowledgeHomeConfiguration(Intent intent) {
@@ -153,29 +176,33 @@ public final class DashboardActivity extends Activity implements GridEditorView.
         LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(28), dp(28));
         mark.setMarginEnd(dp(9));
         header.addView(logo, mark);
+        boolean compact = compactHeader();
         TextView title = PageUi.heading(this, getString(R.string.app_name), 23);
+        title.setSingleLine();
+        title.setAutoSizeTextTypeUniformWithConfiguration(14, 23, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        if (compact) logo.setVisibility(View.GONE);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        Button home = PageUi.button(this, "홈 설정", PageUi.Tone.TEXT, R.drawable.ui_home);
-        home.setOnClickListener(view -> homeSettings());
-        header.addView(home, new LinearLayout.LayoutParams(-2, -2));
+        homeStatus = PageUi.button(this, "홈 설정", PageUi.Tone.TONAL, compact ? 0 : R.drawable.ui_home);
+        homeStatus.setTooltipText("홈 설정");
+        homeStatus.setOnClickListener(view -> homeSettings());
+        header.addView(homeStatus, new LinearLayout.LayoutParams(-2, -2));
         root.addView(header);
 
-        LinearLayout boardHeader = horizontal();
-        boardHeader.setPadding(dp(18), dp(15), dp(16), dp(12));
-        LinearLayout boardTitle = vertical();
-        TextView editorTitle = PageUi.heading(this, "위젯 배치", 26);
-        editorTitle.setLetterSpacing(-.025f);
-        boardTitle.addView(editorTitle);
-        selection = PageUi.text(this, "", 13, false, R.color.muted);
-        boardTitle.addView(selection);
-        boardHeader.addView(boardTitle, new LinearLayout.LayoutParams(0, -2, 1));
-        Button appearance = PageUi.button(this, "격자·배경", PageUi.Tone.TONAL, R.drawable.ui_grid);
+        LinearLayout bar = horizontal();
+        boardHeader = bar;
+        bar.setPadding(dp(18), dp(2), dp(12), dp(6));
+        selection = PageUi.heading(this, "", 16);
+        bar.addView(selection, new LinearLayout.LayoutParams(0, -2, 1));
+        undo = PageUi.iconButton(this, R.drawable.ui_undo, "실행 취소", false);
+        undo.setOnClickListener(view -> undoChange());
+        bar.addView(undo, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        Button appearance = PageUi.button(this, "격자·배경", PageUi.Tone.TEXT, compact ? 0 : R.drawable.ui_grid);
         appearance.setOnClickListener(view -> new AppearanceDialog(this, layout, updated -> {
             if (!save(updated)) return false;
             showGrid();
             return true;
         }).show());
-        boardHeader.addView(appearance);
+        bar.addView(appearance);
         root.addView(boardHeader);
 
         scroll = new ScrollView(this);
@@ -183,15 +210,20 @@ public final class DashboardActivity extends Activity implements GridEditorView.
         scroll.setVerticalScrollBarEnabled(false);
         grid = new GridEditorView(this, scroll, this);
         scroll.addView(grid, new ScrollView.LayoutParams(-1, -2));
-        FrameLayout gridArea = new FrameLayout(this);
-        gridArea.setBackground(PageUi.shape(this, R.color.canvas, 18, 0));
+        gridArea = new FrameLayout(this);
+        gridArea.setBackground(PageUi.shape(this, R.color.canvas, 23, 0));
         gridArea.setClipToOutline(true);
         gridArea.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         empty = emptyState();
-        gridArea.addView(empty, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        ScrollView introduction = new ScrollView(this);
+        introduction.setFillViewport(true);
+        introduction.addView(empty, new ScrollView.LayoutParams(-1, -2));
+        gridArea.addView(introduction, new FrameLayout.LayoutParams(-1, -1));
+        empty = introduction;
         LinearLayout.LayoutParams board = new LinearLayout.LayoutParams(-1, 0, 1);
-        board.setMargins(dp(16), 0, dp(16), dp(12));
+        board.setMargins(dp(12), dp(3), dp(12), dp(10));
         root.addView(gridArea, board);
+        root.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, or, ob) -> fitBoard());
 
         root.addView(PageUi.divider(this));
         LinearLayout footer = vertical();
@@ -203,20 +235,23 @@ public final class DashboardActivity extends Activity implements GridEditorView.
         context.bottomMargin = dp(10);
         footer.addView(actions, context);
 
-        LinearLayout commands = horizontal();
+        commands = horizontal();
         Button add = PageUi.button(this, "위젯 추가", PageUi.Tone.PRIMARY, R.drawable.ui_add);
-        add.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        add.setPaddingRelative(dp(17), dp(9), dp(16), dp(9));
+        add.setGravity(Gravity.CENTER);
+        add.setTextSize(16);
+        add.setMinHeight(dp(54));
+        add.setPaddingRelative(dp(18), dp(9), dp(36), dp(9));
         add.setOnClickListener(view -> WidgetPicker.open(this, manager, this::chooseWidget));
         LinearLayout.LayoutParams primary = new LinearLayout.LayoutParams(0, -2, 1);
-        primary.setMarginEnd(dp(8));
         commands.addView(add, primary);
-        View top = PageUi.iconButton(this, R.drawable.ui_arrow_up, "맨 위로", true);
-        top.setEnabled(false);
+        top = PageUi.iconButton(this, R.drawable.ui_arrow_up, "맨 위로", true);
+        top.setVisibility(View.GONE);
         top.setOnClickListener(view -> scroll.scrollTo(0, 0));
         scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) ->
-                top.setEnabled(y > 0));
-        commands.addView(top, new LinearLayout.LayoutParams(dp(48), dp(48)));
+                top.setVisibility(y > dp(24) && !layout.slots.isEmpty() ? View.VISIBLE : View.GONE));
+        LinearLayout.LayoutParams topSize = new LinearLayout.LayoutParams(dp(54), dp(54));
+        topSize.setMarginStart(dp(8));
+        commands.addView(top, topSize);
         footer.addView(commands);
         root.addView(footer);
         setContentView(root);
@@ -226,37 +261,125 @@ public final class DashboardActivity extends Activity implements GridEditorView.
 
     private View emptyState() {
         LinearLayout prompt = vertical();
-        prompt.setGravity(Gravity.CENTER_HORIZONTAL);
-        prompt.setPadding(dp(18), dp(17), dp(18), dp(17));
+        prompt.setGravity(Gravity.CENTER);
+        prompt.setPadding(dp(18), dp(24), dp(18), dp(24));
         ImageView gridMark = new ImageView(this);
-        gridMark.setImageResource(R.drawable.ui_grid);
-        gridMark.setColorFilter(getColor(R.color.accent));
-        gridMark.setScaleType(ImageView.ScaleType.CENTER);
-        gridMark.setBackground(PageUi.shape(this, R.color.accent_surface, 14, 0));
+        gridMark.setImageResource(R.drawable.ui_first_page);
         gridMark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(48), dp(48));
-        mark.bottomMargin = dp(10);
+        LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(196), dp(142));
+        mark.bottomMargin = dp(22);
         prompt.addView(gridMark, mark);
-        TextView title = PageUi.heading(this, "아직 배치한 위젯이 없어요", 18);
+        TextView title = PageUi.heading(this, "첫 위젯을 골라 보세요", 22);
         title.setGravity(Gravity.CENTER);
         prompt.addView(title);
-        TextView note = PageUi.text(this, "아래에서 첫 위젯을 추가해 보세요.", 14, false, R.color.muted);
+        TextView note = PageUi.text(this, "자주 보는 위젯을 모은 뒤\n홈 화면에 한 번에 추가할 수 있어요.", 15, false, R.color.muted);
+        note.setLineSpacing(dp(3), 1);
+        note.setPadding(0, dp(9), 0, 0);
         note.setGravity(Gravity.CENTER);
         prompt.addView(note);
         return prompt;
     }
 
     private boolean save(WidgetLayoutState next) {
+        return save(next, true);
+    }
+
+    private boolean save(WidgetLayoutState next, boolean remember) {
+        WidgetLayoutState current = WidgetLayoutState.read(this);
+        if (!layout.sameLayout(current)) {
+            history.clear();
+            layout = current;
+            showGrid();
+            tell("다른 화면에서 배치가 바뀌었어요. 다시 시도해 주세요.");
+            return false;
+        }
+        if (layout.sameLayout(next)) return true;
         if (next == null || !next.save(this)) {
             tell("배치를 저장하지 못했습니다.");
             return false;
         }
+        if (layout.slots.size() != next.slots.size()) {
+            history.clear();
+        } else if (remember) {
+            if (history.size() == 20) history.removeFirst();
+            history.addLast(layout);
+        }
         layout = next;
-        HomeSyncService.homeLayoutChanged();
+        undo.setEnabled(!history.isEmpty());
+        if (!HomeSyncService.homeLayoutChanged()) HomeSyncService.resumeIfEnabled(this);
         return true;
     }
 
+    private void undoChange() {
+        WidgetLayoutState previous = history.peekLast();
+        if (previous == null || !save(previous, false)) return;
+        history.removeLast();
+        showGrid();
+        if (selected != 0) grid.reveal(selected);
+        selection.announceForAccessibility("이전 배치로 되돌렸습니다.");
+    }
+
+    private void showStatus() {
+        String status = layout.slots.isEmpty() ? "홈 설정" : HomeSyncService.status(this);
+        boolean problem = HomeSyncService.hasProblem() && !layout.slots.isEmpty();
+        long last = HomeSyncService.lastPublished();
+        boolean active = !problem && HomeSyncService.isRunning() && last > 0;
+        int ink = problem ? R.color.danger : active ? R.color.positive : R.color.accent;
+        int fill = active ? R.color.positive_surface : R.color.accent_surface;
+        homeStatus.setText(status);
+        homeStatus.setContentDescription("홈 설정, " + status);
+        homeStatus.setTextColor(getColor(ink));
+        homeStatus.setCompoundDrawableTintList(PageUi.actionTint(this, ink));
+        homeStatus.setBackground(PageUi.actionBackground(this, fill, 0, ink, 18));
+        if (homeDetail != null) {
+            String time = last == 0 ? "" : "마지막 홈 반영  " +
+                    android.text.format.DateFormat.getTimeFormat(this).format(new java.util.Date(last));
+            if (HomeSyncService.hasProblem()) {
+                homeDetail.setText(getString(R.string.check_home, time).trim());
+            } else if (last > 0) {
+                homeDetail.setText(time);
+            } else if (HomePublisher.homeIds(this).length == 0) {
+                homeDetail.setText(R.string.link_home);
+            } else {
+                homeDetail.setText(status);
+            }
+        }
+    }
+
+    private boolean compactHeader() {
+        Configuration config = getResources().getConfiguration();
+        return config.screenWidthDp < 320 * Math.max(1, config.fontScale);
+    }
+
+    private void refreshHomePreview() {
+        syncPreviewWidth();
+        showStatus();
+    }
+
+    private void syncPreviewWidth() {
+        previewWidth = HomePublisher.previewWidth(this, HomePublisher.homeIds(this));
+        grid.setHomeWidth(previewWidth);
+        fitBoard();
+    }
+
+    // Use the launcher's physical width when possible. In a narrow window the
+    // grid scales the completed image, never asking the provider for a new layout.
+    private void fitBoard() {
+        View parent = (View) gridArea.getParent();
+        int available = parent.getWidth() - parent.getPaddingLeft() - parent.getPaddingRight();
+        if (available <= 0) return;
+        int width = previewWidth > 0 && !layout.slots.isEmpty()
+                ? Math.min(available, Math.max(1, dp(previewWidth))) : Math.max(1, available - 2 * dp(12));
+        LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) gridArea.getLayoutParams();
+        if (params.width == width) return;
+        params.width = width;
+        params.gravity = Gravity.CENTER_HORIZONTAL;
+        params.setMargins(0, dp(3), 0, dp(10));
+        gridArea.setLayoutParams(params);
+    }
+
     private void showGrid() {
+        syncPreviewWidth();
         if (layout.find(selected) == null) selected = 0;
         grid.display(layout, selected);
         empty.setVisibility(layout.slots.isEmpty() ? View.VISIBLE : View.GONE);
@@ -266,7 +389,15 @@ public final class DashboardActivity extends Activity implements GridEditorView.
 
     private void updateSelection() {
         WidgetLayoutState.Slot slot = layout.find(selected);
-        selection.setText("가로 " + layout.columns + "열 · 위젯 " + layout.slots.size() + "개");
+        String summary = getString(R.string.page_summary, layout.slots.size(), layout.columns);
+        selection.setText(compactHeader() ? getString(R.string.widget_count, layout.slots.size()) : summary);
+        selection.setContentDescription(summary);
+        boardHeader.setVisibility(layout.slots.isEmpty() ? View.GONE : View.VISIBLE);
+        undo.setEnabled(!history.isEmpty());
+        top.setVisibility(!layout.slots.isEmpty() && scroll.getScrollY() > dp(24) ? View.VISIBLE : View.GONE);
+        commands.setVisibility(slot != null && getResources().getConfiguration().screenHeightDp < 540
+                ? View.GONE : View.VISIBLE);
+        showStatus();
         if (slot == null) {
             actions.setVisibility(View.GONE);
         } else {
@@ -304,7 +435,7 @@ public final class DashboardActivity extends Activity implements GridEditorView.
     public void adjust(int id) {
         WidgetLayoutState.Slot original = layout.find(id);
         if (original == null) return;
-        PlacementDialog.show(this, name(id), layout, original, true, "저장", updated -> {
+        PlacementDialog.show(this, name(id), layout, original, grid, "저장", updated -> {
             if (!save(updated)) return false;
             showGrid();
             grid.reveal(id);
@@ -341,9 +472,9 @@ public final class DashboardActivity extends Activity implements GridEditorView.
 
     private void chooseWidget(AppWidgetProviderInfo info) {
         if (pendingId > 0) return;
-        pendingId = host.allocateAppWidgetId();
-        Bundle options = sizeOptions(info);
         try {
+            pendingId = host.allocateAppWidgetId();
+            Bundle options = sizeOptions(info);
             if (manager.bindAppWidgetIdIfAllowed(pendingId, info.getProfile(), info.provider, options)) {
                 configureOrAdd();
             } else {
@@ -355,7 +486,7 @@ public final class DashboardActivity extends Activity implements GridEditorView.
                 startActivityForResult(consent, REQUEST_BIND);
             }
         } catch (RuntimeException error) {
-            Log.w("WidgetLab", "bind_failed", error);
+            Log.w("GetPage", "bind_failed");
             cancelAdd("시스템 위젯 승인 화면을 열지 못했습니다.");
         }
     }
@@ -373,7 +504,7 @@ public final class DashboardActivity extends Activity implements GridEditorView.
         try {
             host.startAppWidgetConfigureActivityForResult(this, pendingId, 0, REQUEST_CONFIGURE, null);
         } catch (RuntimeException error) {
-            Log.w("WidgetLab", "configuration_failed", error);
+            Log.w("GetPage", "configuration_failed");
             if (optionalConfiguration(info)) finishAdd();
             else cancelAdd("이 위젯의 설정 화면을 열지 못했습니다.");
         }
@@ -384,10 +515,7 @@ public final class DashboardActivity extends Activity implements GridEditorView.
         super.onActivityResult(request, result, data);
         if ((request != REQUEST_BIND && request != REQUEST_CONFIGURE) || pendingId <= 0) return;
         int returnedId = data == null ? pendingId : data.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, pendingId);
-        if (request == REQUEST_CONFIGURE && result == RESULT_CANCELED && returnedId == pendingId
-                && optionalConfiguration(manager.getAppWidgetInfo(pendingId))) {
-            finishAdd();
-        } else if (result != RESULT_OK || returnedId != pendingId) {
+        if (result != RESULT_OK || returnedId != pendingId) {
             cancelAdd("위젯 추가를 취소했습니다.");
         } else if (request == REQUEST_BIND) {
             configureOrAdd();
@@ -406,6 +534,7 @@ public final class DashboardActivity extends Activity implements GridEditorView.
             cancelAdd("이 위젯에 연결하지 못했습니다.");
             return;
         }
+        layout = WidgetLayoutState.read(this);
         WidgetLayoutState next = layout.append(this, pendingId, info);
         if (next == null || !save(next)) {
             cancelAdd("위젯을 놓을 빈 칸을 확보하지 못했습니다.");
@@ -426,26 +555,49 @@ public final class DashboardActivity extends Activity implements GridEditorView.
     }
 
     private void homeSettings() {
+        if (settingsDialog != null && settingsDialog.isShowing()) return;
         boolean enabled = HomeSyncService.isRunning();
         int homes = HomePublisher.homeIds(this).length;
         LinearLayout form = vertical();
-        form.setPadding(dp(22), dp(4), dp(22), dp(10));
-        TextView connection = PageUi.text(this, homes == 0 ? "홈에 배치되지 않았어요" : "홈에 배치됨 · " + homes + "개",
-                14, true, homes == 0 ? R.color.muted : R.color.positive);
-        connection.setBackground(PageUi.shape(this, homes == 0 ? R.color.tile_surface : R.color.positive_surface, 13, 0));
-        connection.setPadding(dp(12), dp(9), dp(12), dp(9));
-        form.addView(connection);
-
-        Button pin = PageUi.button(this, "홈에 위젯 추가", homes == 0 ? PageUi.Tone.PRIMARY : PageUi.Tone.TONAL,
-                R.drawable.ui_add);
-        addWithTopMargin(form, pin, 8);
-        TextView syncState = PageUi.heading(this, enabled ? "자동 갱신 켜짐" : "자동 갱신 꺼짐", 16);
-        addWithTopMargin(form, syncState, 18);
-        form.addView(PageUi.text(this, "날씨, 일정 등 위젯이 보내는 변경을 홈에 반영합니다.", 13, false, R.color.muted));
-        Button sync = PageUi.button(this, enabled ? "자동 갱신 끄기" : "자동 갱신 켜기", PageUi.Tone.TONAL, 0);
-        addWithTopMargin(form, sync, 8);
-
-        addWithTopMargin(form, PageUi.heading(this, "홈 편집 도구", 16), 18);
+        form.setPadding(dp(22), dp(4), dp(22), dp(8));
+        String heading = homes > 0 ? "홈에 배치됨  ·  " + homes + "개" : "홈에 연결하기";
+        form.addView(PageUi.heading(this, heading, 18));
+        homeDetail = PageUi.text(this, "", 14, false, R.color.muted);
+        homeDetail.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        addWithTopMargin(form, homeDetail, 4);
+        showStatus();
+        Button sync = PageUi.button(this, homes == 0 ? "홈에 추가하고 갱신 켜기"
+                : enabled ? "지금 홈에 반영" : "자동 갱신 켜기", PageUi.Tone.PRIMARY, 0);
+        sync.setEnabled(!layout.slots.isEmpty());
+        addWithTopMargin(form, sync, 12);
+        String help = layout.slots.isEmpty() ? "배치 화면에서 위젯을 먼저 골라 주세요."
+                : "원본 앱이 보낸 위젯 화면을 홈 앱에 전달합니다. 자동 갱신 중에는 알림이 표시됩니다. 날씨 등 새 데이터는 원본 앱이 제공합니다.";
+        addWithTopMargin(form, PageUi.text(this, help, 13, false, R.color.muted), 10);
+        if (!layout.slots.isEmpty()) {
+            String sizing = previewWidth > 0 ? "홈 미리보기 기준 너비  " + dp(previewWidth) + "px"
+                    + (homes > 1 ? "\n다른 크기로 보려면 홈에서 그 위젯의 편집 버튼을 눌러 주세요." : "")
+                    : "홈에서 위젯 크기를 확인하기 전에는 앱 너비로 미리 봅니다.";
+            addWithTopMargin(form, PageUi.text(this, sizing, 13, false, R.color.muted), 10);
+        }
+        if (homes > 0) {
+            Button pin = PageUi.button(this, "홈에 하나 더 추가", PageUi.Tone.TEXT, R.drawable.ui_add);
+            pin.setOnClickListener(view -> {
+                settingsDialog.dismiss();
+                if (!pinWidget()) tell(getString(R.string.pin_from_home));
+            });
+            addWithTopMargin(form, pin, 6);
+        }
+        if (enabled || HomeSyncService.wasEnabled(this)) {
+            Button stop = PageUi.button(this, "자동 갱신 끄기", PageUi.Tone.TEXT, 0);
+            stop.setOnClickListener(view -> {
+                settingsDialog.dismiss();
+                HomeSyncService.disable(this);
+                showStatus();
+            });
+            addWithTopMargin(form, stop, 0);
+        }
+        addWithTopMargin(form, PageUi.divider(this), 10);
+        addWithTopMargin(form, PageUi.heading(this, "홈 편집 도구", 16), 16);
         Switch edit = homeSwitch("편집 버튼 표시", layout.showHomeEdit);
         Switch top = homeSwitch("맨 위로 버튼 표시", layout.showHomeTop);
         form.addView(edit, new LinearLayout.LayoutParams(-1, -2));
@@ -460,18 +612,33 @@ public final class DashboardActivity extends Activity implements GridEditorView.
         edit.setOnClickListener(visibilityChanged);
         top.setOnClickListener(visibilityChanged);
 
+        addWithTopMargin(form, PageUi.divider(this), 8);
+        Button info = PageUi.button(this, "개인정보 및 라이선스", PageUi.Tone.TEXT, 0);
+        info.setOnClickListener(view -> AppInformation.show(this));
+        addWithTopMargin(form, info, 6);
         ScrollView settings = new ScrollView(this);
         settings.addView(form);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("홈 설정").setView(settings)
                 .setNegativeButton("닫기", null).create();
-        sync.setOnClickListener(view -> {
-            dialog.dismiss();
-            if (enabled) HomeSyncService.disable(this);
-            else startSync();
+        settingsDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (settingsDialog == dialog) {
+                settingsDialog = null;
+                homeDetail = null;
+            }
         });
-        pin.setOnClickListener(view -> {
-            dialog.dismiss();
-            if (!pinWidget()) tell(getString(R.string.pin_from_home));
+        sync.setOnClickListener(view -> {
+            if (enabled && homes > 0) {
+                try {
+                    HomeSyncService.refresh(this);
+                    homeDetail.setText("현재 위젯 화면을 홈에 반영하고 있어요.");
+                } catch (RuntimeException unavailable) {
+                    homeDetail.setText("자동 갱신을 다시 켜 주세요.");
+                }
+            } else {
+                dialog.dismiss();
+                startSync();
+            }
         });
         dialog.show();
         PageUi.styleDialog(dialog);
@@ -495,8 +662,12 @@ public final class DashboardActivity extends Activity implements GridEditorView.
     }
 
     private boolean pinWidget() {
-        return manager.isRequestPinAppWidgetSupported()
-                && manager.requestPinAppWidget(HomePublisher.component(this), null, null);
+        try {
+            return manager.isRequestPinAppWidgetSupported()
+                    && manager.requestPinAppWidget(HomePublisher.component(this), null, null);
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     private void startSync() {
@@ -521,7 +692,7 @@ public final class DashboardActivity extends Activity implements GridEditorView.
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 42);
             }
         } catch (RuntimeException error) {
-            Log.w("WidgetLab", "home_grid_start_failed", error);
+            Log.w("GetPage", "home_grid_start_failed");
             tell("홈 자동 갱신을 시작하지 못했습니다.");
         }
     }

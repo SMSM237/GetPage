@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.util.SizeF;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -24,14 +25,28 @@ final class WidgetScaleControl extends LinearLayout {
     private final RadioGroup modes;
     private final RadioButton contentMode;
     private final RadioButton zoomMode;
-    private final SeekBar slider;
+    private final WidgetScaleSlider slider;
     private final Button smaller;
     private final Button larger;
     private final TextView previewStatus;
     private int contentScale = WidgetLayoutState.DEFAULT_CONTENT_SCALE;
     private int zoom = WidgetLayoutState.DEFAULT_ZOOM;
+    private String previewHint = "";
     private boolean previewUnavailable;
-    private boolean noZoomRoom;
+    private boolean motionSupported;
+    private int widgetId;
+    private int limit = 100;
+    private WidgetRenderSize measured;
+    private Runnable redraw;
+    private final Runnable changed = () -> {
+        if (isAttachedToWindow() && redraw != null && isShown()) redraw.run();
+    };
+    private final WidgetHostSession.Listener providerUpdates = (id, removed) -> {
+        if (widgetId != id) return;
+        measured = null;
+        removeCallbacks(changed);
+        postOnAnimation(changed);
+    };
     private Listener listener;
 
     WidgetScaleControl(Context context) {
@@ -48,7 +63,7 @@ final class WidgetScaleControl extends LinearLayout {
         modes.check(contentMode.getId());
         addView(modes, new LayoutParams(-1, -2));
 
-        slider = new SeekBar(context);
+        slider = new WidgetScaleSlider(context);
         slider.setId(View.generateViewId());
         int touchSize = dp(48);
         slider.setMinHeight(touchSize);
@@ -85,7 +100,9 @@ final class WidgetScaleControl extends LinearLayout {
     void setScales(int contentScale, int zoom) {
         this.contentScale = contentScale;
         this.zoom = zoom;
-        setPreviewStatus(false, false);
+        previewUnavailable = true;
+        limit = 100;
+        measured = null;
         showActiveScale();
     }
 
@@ -94,7 +111,54 @@ final class WidgetScaleControl extends LinearLayout {
     }
 
     int zoomPercent() {
-        return zoom;
+        return Math.min(zoom, limit);
+    }
+
+    int zoomForSave() {
+        return previewUnavailable ? zoom : zoomPercent();
+    }
+
+    void onProviderChanged(Runnable redraw) {
+        this.redraw = redraw;
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        try {
+            WidgetHostSession.get(getContext()).subscribe(providerUpdates);
+        } catch (RuntimeException unavailable) {
+            android.util.Log.w("GetPage", "zoom_refresh_unavailable");
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(changed);
+        WidgetHostSession.get(getContext()).unsubscribe(providerUpdates);
+        super.onDetachedFromWindow();
+    }
+
+    // Only the selected widget is probed. Zoom motion itself does not invalidate
+    // the limit. Content scale, slot geometry and a fresh provider delivery do.
+    void measureLimit(int id, SizeF display) {
+        WidgetRenderSize probe = new WidgetRenderSize(display, contentScale, WidgetLayoutState.MAX_ZOOM);
+        if (widgetId == id && probe.matches(measured)) return;
+        widgetId = id;
+        int result = GridEditorView.maximumZoom(getContext(), id, probe);
+        if (result > 0) {
+            try {
+                LiveWidgetView host = WidgetHostSession.get(getContext()).viewFor(id,
+                        android.appwidget.AppWidgetManager.getInstance(getContext()).getAppWidgetInfo(id));
+                motionSupported = host != null && host.motion() != null;
+            } catch (RuntimeException unavailable) {
+                motionSupported = false;
+            }
+        } else motionSupported = false;
+        measured = result > 0 ? probe : null;
+        previewUnavailable = result <= 0;
+        limit = Math.max(100, Math.min(WidgetLayoutState.MAX_ZOOM, result));
+        showActiveScale();
     }
 
     boolean zoomSelected() {
@@ -105,28 +169,44 @@ final class WidgetScaleControl extends LinearLayout {
         modes.check(selected ? zoomMode.getId() : contentMode.getId());
     }
 
-    void setPreviewStatus(boolean unavailable, boolean noRoom) {
-        previewUnavailable = unavailable;
-        noZoomRoom = noRoom;
+    void setPreviewHint(String hint) {
+        previewHint = hint;
         updatePreviewStatus();
     }
 
+    void setPreviewStatus(int percent) {
+        if (percent <= 0) {
+            previewUnavailable = true;
+            measured = null;
+        } else if (measured != null) {
+            previewUnavailable = false;
+            // A delivery may have changed the actual layout between probe and draw.
+            if (percent < zoomPercent() && zoomPercent() > 100) {
+                limit = Math.max(100, percent);
+                measured = null;
+            }
+        }
+        showActiveScale();
+    }
+
     private void updatePreviewStatus() {
-        String status = "";
+        String status = previewHint;
         if (previewUnavailable) status = "미리보기 대기 중";
-        else if (zoomSelected() && zoom > 100 && noZoomRoom) status = "이 칸에서 확대할 여백이 없습니다";
-        else if ((zoomSelected() ? zoom : contentScale) != 100) status = "선택한 버튼을 다시 누르면 100%";
+        else if (motionSupported) {
+            status = (zoomSelected() ? "최대 " + limit + "%  ·  " : "")
+                    + (contentScale == 100 && zoomPercent() == 100 ? "모션 지원" : "두 설정 모두 100%에서 모션 재생");
+        } else if (zoomSelected()) {
+            status = "최대 " + limit + "%" + (zoomPercent() == 100 ? "" : "  ·  다시 누르면 100%");
+        } else if (contentScale != 100) status = "선택한 버튼을 다시 누르면 100%";
         previewStatus.setText(status);
         previewStatus.setVisibility(status.isEmpty() ? GONE : VISIBLE);
     }
 
     private void showActiveScale() {
         boolean zoomActive = zoomSelected();
-        int minimum = minimum();
-        int maximum = zoomActive ? WidgetLayoutState.MAX_ZOOM : WidgetLayoutState.MAX_CONTENT_SCALE;
-        slider.setMax(maximum - minimum);
-        slider.setKeyProgressIncrement(1);
-        slider.setProgress((zoomActive ? zoom : contentScale) - minimum);
+        int maximum = zoomActive ? limit : WidgetLayoutState.MAX_CONTENT_SCALE;
+        slider.range(minimum(), maximum, zoomActive ? WidgetLayoutState.MAX_ZOOM : maximum);
+        slider.setProgress(zoomActive ? zoomPercent() : contentScale);
         String label = zoomActive ? SCREEN_ZOOM : CONTENT_SCALE;
         slider.setContentDescription(label);
         smaller.setContentDescription(label + " 1% 줄이기");
@@ -138,7 +218,7 @@ final class WidgetScaleControl extends LinearLayout {
     }
 
     private void applySliderValue() {
-        int percent = minimum() + slider.getProgress();
+        int percent = slider.getProgress();
         if (zoomSelected()) zoom = percent;
         else contentScale = percent;
         updateLabels();
@@ -147,13 +227,15 @@ final class WidgetScaleControl extends LinearLayout {
     }
 
     private void updateLabels() {
-        contentMode.setText(CONTENT_SCALE + " " + contentScale + "%");
-        zoomMode.setText(SCREEN_ZOOM + " " + zoom + "%");
+        contentMode.setText(getContext().getString(R.string.scale_percentage, CONTENT_SCALE, contentScale));
+        zoomMode.setText(getContext().getString(R.string.scale_percentage, SCREEN_ZOOM, zoomPercent()));
         resetHint(contentMode, contentScale);
-        resetHint(zoomMode, zoom);
-        slider.setStateDescription((zoomSelected() ? zoom : contentScale) + "%");
-        smaller.setEnabled(slider.getProgress() > 0);
-        larger.setEnabled(slider.getProgress() < slider.getMax());
+        resetHint(zoomMode, zoomPercent());
+        slider.setStateDescription(slider.getProgress() + "%, 최대 " + slider.getMax() + "%");
+        boolean ready = !zoomSelected() || !previewUnavailable;
+        slider.setEnabled(ready);
+        smaller.setEnabled(ready && slider.getProgress() > slider.getMin());
+        larger.setEnabled(ready && slider.getProgress() < slider.getMax());
     }
 
     private int minimum() {
@@ -165,8 +247,8 @@ final class WidgetScaleControl extends LinearLayout {
             @Override public void toggle() {
                 if (!isChecked()) {
                     super.toggle();
-                } else if (slider.getProgress() != 100 - minimum()) {
-                    slider.setProgress(100 - minimum());
+                } else if (slider.getProgress() != 100) {
+                    slider.setProgress(100);
                     applySliderValue();
                 }
             }

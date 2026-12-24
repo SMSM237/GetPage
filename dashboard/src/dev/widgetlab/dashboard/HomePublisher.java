@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.RectF;
 import android.os.Bundle;
 import android.util.Log;
@@ -46,7 +47,11 @@ public final class HomePublisher extends AppWidgetProvider {
 
     @Override
     public void onUpdate(Context context, AppWidgetManager manager, int[] appWidgetIds) {
-        if (!HomeSyncService.homeLayoutChanged()) showNotice(context, context.getString(R.string.widget_setup));
+        if (!HomeSyncService.homeLayoutChanged()) {
+            HomeSyncService.resumeIfEnabled(context);
+            showNotice(context, context.getString(HomeSyncService.wasEnabled(context)
+                    ? R.string.widget_setup : R.string.home_sync_enable));
+        }
     }
 
     @Override
@@ -59,6 +64,14 @@ public final class HomePublisher extends AppWidgetProvider {
         HomeSyncService.homeLayoutChanged();
     }
 
+    @Override
+    public void onDisabled(Context context) {
+        if (homeIds(context).length == 0) {
+            previewSettings(context).edit().clear().apply();
+            HomeSyncService.disable(context);
+        }
+    }
+
     static void showNotice(Context context, String label) {
         int[] ids = homeIds(context);
         if (ids.length == 0) return;
@@ -69,21 +82,49 @@ public final class HomePublisher extends AppWidgetProvider {
         views.setViewVisibility(R.id.home_top, View.GONE);
         views.setViewVisibility(R.id.home_edit, View.GONE);
         views.setRemoteAdapter(R.id.home_list, new RemoteViews.RemoteCollectionItems.Builder().build());
-        AppWidgetManager.getInstance(context).updateAppWidget(ids, views);
+        try {
+            AppWidgetManager.getInstance(context).updateAppWidget(ids, views);
+        } catch (RuntimeException unavailable) {
+            Log.w("GetPage", "notice_delivery_failed");
+        }
+    }
+
+    private static SharedPreferences previewSettings(Context context) {
+        return context.getSharedPreferences("preview_home", Context.MODE_PRIVATE);
+    }
+
+    static void rememberVariant(Context context, int id, float width) {
+        // Only record widths confirmed by a launcher action, never a screen capture.
+        if (id <= 0 || !Float.isFinite(width) || width <= 0) return;
+        String key = "width_" + context.getResources().getConfiguration().orientation;
+        SharedPreferences prefs = previewSettings(context);
+        if (prefs.getInt("id", 0) == id && prefs.getFloat(key, 0) == width) return;
+        SharedPreferences.Editor change = prefs.edit();
+        if (prefs.getInt("id", 0) != id) change.clear();
+        change.putInt("id", id).putFloat(key, width).apply();
     }
 
     static float referenceWidth(Context context, int[] instances) {
-        float available = Math.max(120, context.getResources().getConfiguration().screenWidthDp - 24);
-        float closest = available;
-        float distance = Float.MAX_VALUE;
-        for (float width : viewportWidths(context, instances)) {
-            float difference = Math.abs(available - width);
-            if (difference < distance) {
-                distance = difference;
-                closest = width;
-            }
+        float width = previewWidth(context, instances);
+        return width > 0 ? width : Math.max(120, context.getResources().getConfiguration().screenWidthDp - 24);
+    }
+
+    /** Zero means there is no launcher measurement and the editor should use its own width. */
+    static float previewWidth(Context context, int[] instances) {
+        if (instances.length == 0) return 0;
+        SharedPreferences prefs = previewSettings(context);
+        android.content.res.Configuration config = context.getResources().getConfiguration();
+        android.util.DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+        float available = context.getSystemService(android.view.WindowManager.class)
+                .getMaximumWindowMetrics().getBounds().width() / metrics.density;
+        HomeWidth selected = new HomeWidth(available, prefs.getInt("id", 0),
+                prefs.getFloat("width_" + config.orientation, 0));
+        AppWidgetManager manager = AppWidgetManager.getInstance(context);
+        for (int id : instances) {
+            Bundle options = manager.getAppWidgetOptions(id);
+            for (SizeF size : reportedSizes(options)) selected.consider(id, size.getWidth());
         }
-        return closest;
+        return selected.value();
     }
 
     static Set<Float> viewportWidths(Context context, int[] instances) {
@@ -96,11 +137,18 @@ public final class HomePublisher extends AppWidgetProvider {
     }
 
     static List<SizeF> sizes(Context context, Bundle options) {
+        List<SizeF> reported = reportedSizes(options);
+        return reported.isEmpty() ? Collections.singletonList(new SizeF(
+                Math.max(120, context.getResources().getConfiguration().screenWidthDp - 24), 300)) : reported;
+    }
+
+    private static List<SizeF> reportedSizes(Bundle options) {
         ArrayList<SizeF> supplied = options.getParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES);
         List<SizeF> sizes = new ArrayList<>();
         if (supplied != null) {
             for (SizeF size : supplied) {
-                if (size != null && size.getWidth() > 0 && size.getHeight() > 0
+                if (size != null && Float.isFinite(size.getWidth()) && Float.isFinite(size.getHeight())
+                        && size.getWidth() > 0 && size.getHeight() > 0
                         && !sizes.contains(size) && sizes.size() < 8) sizes.add(size);
             }
         }
@@ -113,44 +161,100 @@ public final class HomePublisher extends AppWidgetProvider {
         if (maxWidth > 0 && minHeight > 0 && (maxWidth != minWidth || minHeight != maxHeight)) {
             sizes.add(new SizeF(maxWidth, minHeight));
         }
-        if (!sizes.isEmpty()) return sizes;
-        return Collections.singletonList(new SizeF(
-                Math.max(120, context.getResources().getConfiguration().screenWidthDp - 24), 300));
+        return sizes;
     }
 
-    static void publish(Context context, int[] instances, WidgetLayoutState state,
+    static Set<Integer> publish(Context context, int[] instances, WidgetLayoutState state,
                         Map<Float, Map<Integer, HomeFrame>> frames, Map<Integer, String> labels,
-                        boolean resetScroll, Set<Integer> alternateLayout) {
+                        boolean resetScroll, Set<Integer> alternateLayout, Set<Integer> topRequests, int anchor) {
         AppWidgetManager manager = AppWidgetManager.getInstance(context);
+        Map<Integer, List<SizeF>> options = new LinkedHashMap<>();
+        for (int id : instances) options.put(id, sizes(context, manager.getAppWidgetOptions(id)));
+        // A single update includes every size of that instance, including repeated widths.
+        Set<Integer> motion = new LinkedHashSet<>();
+        int remaining = 192 * 1024;
+        if (HomeFrameStore.defaultHome(context) != null) {
+            candidates: for (WidgetLayoutState.Slot slot : state.slots) {
+                int cost = 0;
+                for (List<SizeF> variants : options.values()) {
+                    int instanceBytes = 0;
+                    for (SizeF variant : variants) {
+                        HomeFrame frame = frames.getOrDefault(variant.getWidth(), Collections.emptyMap()).get(slot.id);
+                        if (frame == null || frame.motion == null) continue candidates;
+                        instanceBytes += frame.motion.bytes;
+                    }
+                    cost = Math.max(cost, instanceBytes);
+                }
+                if (cost > 0 && cost <= remaining) {
+                    remaining -= cost;
+                    motion.add(slot.id);
+                }
+            }
+        }
+        // Reapplying a visible ListView can leave Chronometer stopped in temporarily detached
+        // rows. A fresh list delivers the visibility callback. Retain the row just operated on.
+        boolean timer = false;
+        for (Map<Integer, HomeFrame> variant : frames.values()) {
+            for (int slot : motion) {
+                HomeFrame frame = variant.get(slot);
+                if (frame != null && frame.motion != null && frame.motion.timer) timer = true;
+            }
+        }
         for (int id : instances) {
-            List<SizeF> sizes = sizes(context, manager.getAppWidgetOptions(id));
+            if ((timer || topRequests.contains(id)) && !alternateLayout.add(id)) alternateLayout.remove(id);
+        }
+        try {
+            publishGrid(context, options, state, frames, labels, resetScroll, alternateLayout, motion,
+                    topRequests, timer ? anchor : 0);
+        } catch (RuntimeException rejected) {
+            if (motion.isEmpty()) throw rejected;
+            Log.w("GetPage", "home_motion_unavailable");
+            motion.clear();
+            publishGrid(context, options, state, frames, labels, resetScroll, alternateLayout, motion, topRequests, 0);
+        }
+        return motion;
+    }
+
+    private static void publishGrid(Context context, Map<Integer, List<SizeF>> options, WidgetLayoutState state,
+                        Map<Float, Map<Integer, HomeFrame>> frames, Map<Integer, String> labels,
+                        boolean resetScroll, Set<Integer> alternateLayout, Set<Integer> motion,
+                        Set<Integer> topRequests, int anchor) {
+        AppWidgetManager manager = AppWidgetManager.getInstance(context);
+        for (Map.Entry<Integer, List<SizeF>> instance : options.entrySet()) {
+            int id = instance.getKey();
             Map<SizeF, RemoteViews> responsive = new LinkedHashMap<>();
             int layout = alternateLayout.contains(id) ? R.layout.home_at_top : R.layout.home;
-            for (SizeF size : sizes) {
+            for (SizeF size : instance.getValue()) {
                 Map<Integer, HomeFrame> previews = frames.getOrDefault(size.getWidth(), Collections.emptyMap());
-                responsive.put(size, makeHome(context, id, layout, size, state, previews, labels, resetScroll));
+                responsive.put(size, makeHome(context, id, layout, size, state, previews, labels, resetScroll, motion,
+                        topRequests.contains(id) ? 0 : anchor));
             }
             manager.updateAppWidget(id, responsive.size() == 1 ? responsive.values().iterator().next()
                     : new RemoteViews(responsive));
-            Log.i("WidgetLab", "home_grid_sent home=" + id + " sizes=" + sizes
-                    + " rows=" + state.rows() + " cards=" + state.slots.size() + " variants=" + frames.size());
         }
     }
 
     private static RemoteViews makeHome(Context context, int id, int layout, SizeF size, WidgetLayoutState state,
                                         Map<Integer, HomeFrame> previews, Map<Integer, String> labels,
-                                        boolean resetScroll) {
-        RemoteViews home = base(context, state.background, layout);
+                                        boolean resetScroll, Set<Integer> motion, int anchor) {
         GridGeometry grid = new GridGeometry(size.getWidth(), state.columns, state.gapDp);
+        int totalRows = state.rows();
+        WidgetLayoutState.Slot target = state.find(anchor);
+        boolean atBottom = !resetScroll && target != null && grid.span(target.bottom()) > size.getHeight()
+                && grid.start(totalRows - target.y) <= size.getHeight();
+        if (atBottom) layout = layout == R.layout.home ? R.layout.home_bottom : R.layout.home_at_bottom;
+        RemoteViews home = base(context, state.background, layout);
         RemoteViews.RemoteCollectionItems.Builder items =
                 new RemoteViews.RemoteCollectionItems.Builder().setHasStableIds(true);
-        int totalRows = state.rows();
+        int itemIndex = 0;
+        int anchorIndex = 0;
         int first = 0;
         int previousBottom = 0;
         while (first < state.slots.size()) {
             WidgetLayoutState.Slot start = state.slots.get(first);
             if (start.y > previousBottom) {
                 items.addItem(-1L - previousBottom, band(context, grid.start(start.y - previousBottom)));
+                itemIndex++;
             }
             int bottom = start.bottom();
             int end = first + 1;
@@ -163,11 +267,14 @@ public final class HomePublisher extends AppWidgetProvider {
             RemoteViews band = band(context, bottom == totalRows ? grid.span(rows) : grid.start(rows));
             for (int i = first; i < end; i++) {
                 WidgetLayoutState.Slot slot = state.slots.get(i);
+                if (slot.id == anchor) anchorIndex = itemIndex;
                 String name = labels.getOrDefault(slot.id, "연결된 위젯");
                 band.addStableView(R.id.row_band,
-                        tile(context, slot, start.y, grid, size.getWidth(), name, previews.get(slot.id)), slot.id);
+                        tile(context, slot, start.y, grid, size.getWidth(), name, previews.get(slot.id),
+                                motion.contains(slot.id)), slot.id);
             }
             items.addItem(start.id, band);
+            itemIndex++;
             first = end;
             previousBottom = bottom;
         }
@@ -179,7 +286,7 @@ public final class HomePublisher extends AppWidgetProvider {
             items.addItem(Long.MIN_VALUE, band(context, HOME_BUTTON_SIZE));
         }
         home.setRemoteAdapter(R.id.home_list, items.build());
-        home.setPendingIntentTemplate(R.id.home_list, HomeTapActivity.template(context));
+        home.setPendingIntentTemplate(R.id.home_list, HomeTapActivity.template(context, id));
         home.setOnClickPendingIntent(R.id.home_top, showTop ? HomeControlReceiver.top(context, id) : null);
         home.setOnClickPendingIntent(R.id.home_edit, showEdit ? HomeEditActivity.open(context, id, size) : null);
         home.setViewVisibility(R.id.home_empty, View.GONE);
@@ -187,6 +294,9 @@ public final class HomePublisher extends AppWidgetProvider {
         home.setViewVisibility(R.id.home_top, showTop ? View.VISIBLE : View.GONE);
         home.setViewVisibility(R.id.home_edit, showEdit ? View.VISIBLE : View.GONE);
         if (resetScroll) home.setScrollPosition(R.id.home_list, 0);
+        else if (!atBottom && anchorIndex > 0 && contentHeight > size.getHeight()) {
+            home.setScrollPosition(R.id.home_list, anchorIndex);
+        }
         return home;
     }
 
@@ -198,7 +308,7 @@ public final class HomePublisher extends AppWidgetProvider {
     }
 
     private static RemoteViews tile(Context context, WidgetLayoutState.Slot slot, int row, GridGeometry grid,
-                                    float viewportWidth, String label, HomeFrame preview) {
+                                    float viewportWidth, String label, HomeFrame preview, boolean allowMotion) {
         RemoteViews tile = new RemoteViews(context.getPackageName(), R.layout.home_tile);
         SizeF size = grid.size(slot.width, slot.height);
         if (preview != null && !new WidgetRenderSize(size, slot.contentScale, slot.zoom).matches(preview.size)) {
@@ -213,15 +323,19 @@ public final class HomePublisher extends AppWidgetProvider {
         tile.setOnClickFillInIntent(R.id.tile_image, open);
         tile.setOnClickFillInIntent(R.id.tile_empty, open);
         boolean image = preview != null;
+        boolean live = image && allowMotion && preview.motion != null;
+        tile.removeAllViews(R.id.tile_live);
+        tile.setViewVisibility(R.id.tile_live, live ? View.VISIBLE : View.GONE);
         tile.removeAllViews(R.id.tile_touches);
         tile.setViewVisibility(R.id.tile_empty, image ? View.GONE : View.VISIBLE);
         tile.setViewVisibility(R.id.tile_image, image ? View.VISIBLE : View.GONE);
         tile.setTextViewText(R.id.tile_empty, label);
         if (!image) return tile;
 
-        if (preview.image != null) tile.setImageViewUri(R.id.tile_image, preview.image);
+        if (live) tile.setImageViewResource(R.id.tile_image, 0);
+        else if (preview.image != null) tile.setImageViewUri(R.id.tile_image, preview.image);
         else tile.setImageViewBitmap(R.id.tile_image, preview.fallback);
-        String description = preview.accessibilityText.isEmpty() ? label : label + " · " + preview.accessibilityText;
+        String description = live || preview.accessibilityText.isEmpty() ? label : label + " · " + preview.accessibilityText;
         tile.setContentDescription(R.id.tile_image, description);
         int region = 0;
         for (WidgetControls.Target action : preview.controls) {
@@ -234,6 +348,8 @@ public final class HomePublisher extends AppWidgetProvider {
             touch.setOnClickFillInIntent(R.id.tile_action, HomeTapActivity.fillIn(slot.id, viewportWidth, action.key));
             tile.addStableView(R.id.tile_touches, touch, region++);
         }
+        // Keep all click handling on the existing GetPage overlay, above the provider's UI.
+        if (live) tile.addStableView(R.id.tile_live, preview.motion.homeContent(), slot.id);
         return tile;
     }
 
@@ -249,6 +365,7 @@ public final class HomePublisher extends AppWidgetProvider {
         views.setInt(android.R.id.background, "setBackgroundColor", color);
         views.setViewOutlinePreferredRadiusDimen(android.R.id.background, R.dimen.widget_corner_radius);
         Intent open = new Intent(context, DashboardActivity.class)
+                .setAction(DashboardActivity.HOME_SETTINGS)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         views.setOnClickPendingIntent(R.id.home_empty, PendingIntent.getActivity(context, 1, open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
