@@ -57,7 +57,7 @@ final class WidgetPreviewView extends FrameLayout {
             if (info == null) return;
             LiveWidgetView content = new LiveWidgetView(getContext());
             content.setAppWidget(id, info);
-            content.updateAppWidget(next.copy());
+            content.updateAppWidget(next.copy(size));
             if (!content.hasContent()) return;
             content.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             content.setPivotX(0);

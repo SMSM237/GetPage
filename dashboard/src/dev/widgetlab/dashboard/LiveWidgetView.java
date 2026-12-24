@@ -222,7 +222,12 @@ final class LiveWidgetView extends AppWidgetHostView {
             if (fit.monthGrid) applied = WidgetArtworkFit.enlargeMonth(bitmap, size.zoom, actions, radius, probe);
             else if (fit.artwork) applied = WidgetArtworkFit.enlarge(bitmap, size.zoom, actions, radius);
             if (!probe) roundFrame(canvas, bitmap, radius);
-            WidgetMotion motion = !probe && size.scale == 100 && size.zoom == 100 ? motion() : null;
+            WidgetMotion motion = probe ? null : motion();
+            // Full-size fitCenter layers do not reflow with content scale. An artwork
+            // edit that actually moved pixels must still use the rendered image.
+            if (motion != null && (motion.hasLayers() ? applied > 100 : size.scale != 100 || size.zoom != 100)) {
+                motion = null;
+            }
             return new Preview(bitmap, text.toString(), actions, fit.layout, applied, motion);
         } catch (RuntimeException exception) {
             Log.w("GetPage", "preview_draw_failed");

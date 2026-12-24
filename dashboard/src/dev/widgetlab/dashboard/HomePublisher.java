@@ -173,20 +173,32 @@ public final class HomePublisher extends AppWidgetProvider {
         // A single update includes every size of that instance, including repeated widths.
         Set<Integer> motion = new LinkedHashSet<>();
         int remaining = 192 * 1024;
+        MotionLimits imagesBudget = new MotionLimits(LayeredMotion.budget(context.getResources().getDisplayMetrics()));
+        Set<Integer> imageMotion = new LinkedHashSet<>();
         if (HomeFrameStore.defaultHome(context) != null) {
             candidates: for (WidgetLayoutState.Slot slot : state.slots) {
                 int cost = 0;
+                int images = 0;
                 for (List<SizeF> variants : options.values()) {
                     int instanceBytes = 0;
+                    int instanceImages = 0;
+                    List<WidgetMotion> counted = new ArrayList<>();
                     for (SizeF variant : variants) {
                         HomeFrame frame = frames.getOrDefault(variant.getWidth(), Collections.emptyMap()).get(slot.id);
                         if (frame == null || frame.motion == null) continue candidates;
                         instanceBytes += frame.motion.bytes;
+                        // Responsive variants share the root RemoteViews bitmap cache.
+                        if (frame.motion.bitmapBytes() > 0 && counted.stream().noneMatch(frame.motion::sameSource)) {
+                            counted.add(frame.motion);
+                            instanceImages += frame.motion.bitmapBytes();
+                        }
                     }
                     cost = Math.max(cost, instanceBytes);
+                    images = Math.max(images, instanceImages);
                 }
-                if (cost > 0 && cost <= remaining) {
+                if (cost > 0 && cost <= remaining && (images == 0 || imagesBudget.reserve(images))) {
                     remaining -= cost;
+                    if (images > 0) imageMotion.add(slot.id);
                     motion.add(slot.id);
                 }
             }
@@ -208,6 +220,14 @@ public final class HomePublisher extends AppWidgetProvider {
                     topRequests, timer ? anchor : 0);
         } catch (RuntimeException rejected) {
             if (motion.isEmpty()) throw rejected;
+            if (motion.removeAll(imageMotion) && !motion.isEmpty()) {
+                // An OEM bitmap limit must not turn neighbouring clocks into stills.
+                try {
+                    publishGrid(context, options, state, frames, labels, resetScroll, alternateLayout, motion,
+                            topRequests, timer ? anchor : 0);
+                    return motion;
+                } catch (RuntimeException ignored) { /* Retry once with stills only. */ }
+            }
             Log.w("GetPage", "home_motion_unavailable");
             motion.clear();
             publishGrid(context, options, state, frames, labels, resetScroll, alternateLayout, motion, topRequests, 0);
@@ -349,7 +369,7 @@ public final class HomePublisher extends AppWidgetProvider {
             tile.addStableView(R.id.tile_touches, touch, region++);
         }
         // Keep all click handling on the existing GetPage overlay, above the provider's UI.
-        if (live) tile.addStableView(R.id.tile_live, preview.motion.homeContent(), slot.id);
+        if (live) tile.addStableView(R.id.tile_live, preview.motion.homeContent(preview.size), slot.id);
         return tile;
     }
 

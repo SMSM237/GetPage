@@ -23,27 +23,36 @@ final class WidgetMotion {
     private static final int MAX_BYTES = 96 * 1024;
     private static final int MAX_NODES = 160;
     private final RemoteViews source;
+    private final LayeredMotion layers;
     final int bytes;
     final boolean timer;
 
-    private WidgetMotion(RemoteViews source, int bytes, boolean timer) {
+    private WidgetMotion(RemoteViews source, int bytes, boolean timer, LayeredMotion layers) {
         this.source = source;
+        this.layers = layers;
         this.bytes = bytes;
         this.timer = timer;
     }
 
-    RemoteViews copy() {
+    RemoteViews copy(WidgetRenderSize size) {
         // Adding a child changes its RemoteViews root and bitmap cache.
-        return new RemoteViews(source);
+        return layers == null ? new RemoteViews(source) : layers.copy(size);
     }
 
-    RemoteViews homeContent() {
+    boolean hasLayers() { return layers != null; }
+
+    int bitmapBytes() {
+        return layers == null ? 0 : layers.bitmapBytes;
+    }
+
+    RemoteViews homeContent(WidgetRenderSize size) {
+        if (layers != null) return copy(size);
         // A ViewGroup resolves a child's root layout params with the *parent's* resources.
         // Use an empty framework FrameLayout in the provider's context so dimensions
         // supplied via provider-specific XML styles also work (e.g. Google Stopwatch).
         RemoteViews parent = new RemoteViews(source.getPackage(), android.R.layout.list_content, R.id.tile_live);
         parent.removeAllViews(R.id.tile_live);
-        parent.addStableView(R.id.tile_live, copy(), 0);
+        parent.addStableView(R.id.tile_live, copy(size), 0);
         return parent;
     }
 
@@ -51,10 +60,14 @@ final class WidgetMotion {
         // Launcher-side inflation failures happen after updateAppWidget has returned.
         // Test the actual package boundary before allowing this slot into a home row.
         RemoteViews tile = new RemoteViews(context.getPackageName(), R.layout.home_tile);
-        tile.addStableView(R.id.tile_live, homeContent(), 0);
+        tile.addStableView(R.id.tile_live, homeContent(null), 0);
         View test = tile.apply(context, new FrameLayout(context));
         ViewGroup slot = test.findViewById(R.id.tile_live);
         if (slot == null || slot.getChildCount() != 1 || !(slot.getChildAt(0) instanceof FrameLayout)) return false;
+        if (layers != null) {
+            ViewFlipper pages = slot.findViewById(R.id.motion_frames);
+            return pages != null && pages.getChildCount() == layers.count && pages.isAutoStart();
+        }
         return ((FrameLayout) slot.getChildAt(0)).getChildCount() == 1;
     }
 
@@ -73,8 +86,16 @@ final class WidgetMotion {
             Parcel parcel = Parcel.obtain();
             try {
                 source.writeToParcel(parcel, 0);
-                if (parcel.dataSize() > MAX_BYTES || parcel.hasFileDescriptors()) return null;
-                WidgetMotion candidate = new WidgetMotion(source, parcel.dataSize() + 512, scan.timer);
+                LayeredMotion layers = null;
+                if (parcel.hasFileDescriptors()) {
+                    layers = LayeredMotion.read(host);
+                    if (layers == null) return null;
+                    parcel.setDataSize(0);
+                    parcel.setDataPosition(0);
+                    layers.views.writeToParcel(parcel, 0);
+                }
+                if (parcel.dataSize() > MAX_BYTES) return null;
+                WidgetMotion candidate = new WidgetMotion(source, parcel.dataSize() + 512, scan.timer, layers);
                 return candidate.canNest(host.getContext()) ? candidate : null;
             } finally {
                 parcel.recycle();
