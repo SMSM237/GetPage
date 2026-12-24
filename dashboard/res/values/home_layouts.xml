@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <item name="home_at_top" type="layout">@layout/home</item>
+    <item name="home_at_bottom" type="layout">@layout/home_bottom</item>
 </resources>
