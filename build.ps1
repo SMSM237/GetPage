@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $moduleDir = Join-Path $PSScriptRoot $Module
 if (-not $OutputApk) {
-    $fileName = if ($Module -eq 'samples') { 'WidgetLab-TestWidget.apk' } else { 'WidgetLab.apk' }
+    $fileName = if ($Module -eq 'samples') { 'WidgetLab-TestWidget.apk' } else { 'GetPage.apk' }
     $OutputApk = Join-Path $PSScriptRoot $fileName
 }
 if (-not $SdkDir) { $SdkDir = $env:ANDROID_SDK_ROOT }
@@ -53,7 +53,7 @@ $classesJar = Join-Path $intermediates 'classes.jar'
 Invoke-BuildTool $aapt2 @('compile', '--dir', (Join-Path $moduleDir 'res'), '-o', $compiledResources)
 $assetArgs = @()
 if (Test-Path -LiteralPath (Join-Path $moduleDir 'assets')) { $assetArgs = @('-A', (Join-Path $moduleDir 'assets')) }
-Invoke-BuildTool $aapt2 (@('link', '-I', $androidJar, '--manifest',
+Invoke-BuildTool $aapt2 (@('link', '-I', $androidJar, '--min-sdk-version', '31', '--target-sdk-version', '36', '--manifest',
     (Join-Path $moduleDir 'AndroidManifest.xml'), '--java', $generated, '-o', $resourceApk) + $assetArgs + @($compiledResources))
 
 $sources = @(Get-ChildItem -LiteralPath @((Join-Path $moduleDir 'src'), $generated) -Recurse -Filter '*.java' -File)
