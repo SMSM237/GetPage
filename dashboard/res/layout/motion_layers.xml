@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:layoutDirection="ltr" android:importantForAccessibility="noHideDescendants">
+    <ImageView android:id="@+id/motion_background"
+        android:layout_width="match_parent" android:layout_height="match_parent"
+        android:scaleType="fitCenter" android:importantForAccessibility="no" />
+    <ViewFlipper android:id="@+id/motion_frames"
+        android:layout_width="match_parent" android:layout_height="match_parent"
+        android:flipInterval="150" android:autoStart="true" />
+</FrameLayout>
