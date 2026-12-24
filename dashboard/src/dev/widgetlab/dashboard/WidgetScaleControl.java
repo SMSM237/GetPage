@@ -34,6 +34,7 @@ final class WidgetScaleControl extends LinearLayout {
     private String previewHint = "";
     private boolean previewUnavailable;
     private boolean motionSupported;
+    private boolean layeredMotion;
     private int widgetId;
     private int limit = 100;
     private WidgetRenderSize measured;
@@ -150,7 +151,9 @@ final class WidgetScaleControl extends LinearLayout {
             try {
                 LiveWidgetView host = WidgetHostSession.get(getContext()).viewFor(id,
                         android.appwidget.AppWidgetManager.getInstance(getContext()).getAppWidgetInfo(id));
-                motionSupported = host != null && host.motion() != null;
+                WidgetMotion motion = host == null ? null : host.motion();
+                motionSupported = motion != null;
+                layeredMotion = motion != null && motion.hasLayers();
             } catch (RuntimeException unavailable) {
                 motionSupported = false;
             }
@@ -193,8 +196,9 @@ final class WidgetScaleControl extends LinearLayout {
         String status = previewHint;
         if (previewUnavailable) status = "미리보기 대기 중";
         else if (motionSupported) {
+            boolean plays = layeredMotion ? zoomPercent() <= 100 : contentScale == 100 && zoomPercent() == 100;
             status = (zoomSelected() ? "최대 " + limit + "%  ·  " : "")
-                    + (contentScale == 100 && zoomPercent() == 100 ? "모션 지원" : "두 설정 모두 100%에서 모션 재생");
+                    + (plays ? "모션 지원" : layeredMotion ? "화면 배율 100% 이하에서 모션 재생" : "두 설정 모두 100%에서 모션 재생");
         } else if (zoomSelected()) {
             status = "최대 " + limit + "%" + (zoomPercent() == 100 ? "" : "  ·  다시 누르면 100%");
         } else if (contentScale != 100) status = "선택한 버튼을 다시 누르면 100%";
