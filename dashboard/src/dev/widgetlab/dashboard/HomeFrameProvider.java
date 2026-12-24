@@ -17,7 +17,9 @@ public final class HomeFrameProvider extends ContentProvider {
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         File file = HomeFrameStore.file(getContext(), uri);
-        if (!"r".equals(mode) || file == null) throw new FileNotFoundException();
+        if (!"r".equals(mode) || file == null || !HomeSyncService.wasEnabled(getContext())) {
+            throw new FileNotFoundException();
+        }
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 

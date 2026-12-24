@@ -38,7 +38,12 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
     private LinearLayout panel;
     private ScrollView scroll;
     private GridEditorView grid;
+    private final Runnable publishedPreview = this::refreshPreview;
     private TextView title;
+    private View undo;
+    private final java.util.ArrayDeque<WidgetLayoutState> history = new java.util.ArrayDeque<>();
+    private long scaleChangedAt;
+    private int scaleChangedId;
     private ScrollView controls;
     private WidgetActions actions;
     private WidgetScaleControl scaleControl;
@@ -104,7 +109,9 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         float height = intent.getFloatExtra(HEIGHT, 0);
         widgetSize = width > 0 && height > 0 && Float.isFinite(width) && Float.isFinite(height)
                 ? new SizeF(width, height) : HomePublisher.sizes(this, manager.getAppWidgetOptions(homeId)).get(0);
+        if (!configuration && width == widgetSize.getWidth()) HomePublisher.rememberVariant(this, homeId, width);
         build();
+        HomeSyncService.observe(publishedPreview);
         if (saved != null) {
             scaleControl.setZoomSelected(saved.getBoolean("zoomSelected"));
             for (WidgetLayoutState.Slot slot : draft.slots) {
@@ -117,9 +124,15 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         if (saved != null) scroll.post(() -> scroll.scrollTo(0, saved.getInt("scroll")));
     }
 
+    private void refreshPreview() {
+        grid.setHomeWidth(widgetSize.getWidth());
+    }
+
     private void build() {
         getWindow().setDecorFitsSystemWindows(false);
         root = new FrameLayout(this);
+        // The launcher supplies absolute display coordinates, even in RTL locales.
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setAccessibilityPaneTitle("위젯 배치 편집");
@@ -135,13 +148,20 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         toolbar.setPadding(dp(4), dp(2), dp(4), dp(2));
         Button cancel = PageUi.button(this, "취소", PageUi.Tone.TEXT, 0);
         cancel.setTextColor(PageUi.actionTint(this, R.color.ink));
-        cancel.setOnClickListener(view -> finish());
+        cancel.setOnClickListener(view -> discardOrClose());
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::discardOrClose);
+        }
         toolbar.addView(cancel, new LinearLayout.LayoutParams(-2, -2));
         title = PageUi.heading(this, "배치 편집", 16);
         title.setGravity(Gravity.CENTER);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         toolbar.addView(title, new LinearLayout.LayoutParams(0, -1, 1));
+        undo = PageUi.iconButton(this, R.drawable.ui_undo, "실행 취소", false);
+        undo.setOnClickListener(view -> undoChange());
+        toolbar.addView(undo, new LinearLayout.LayoutParams(dp(48), dp(48)));
         Button save = PageUi.button(this, "저장", PageUi.Tone.PRIMARY, 0);
         save.setOnClickListener(view -> save());
         toolbar.addView(save, new LinearLayout.LayoutParams(-2, -2));
@@ -151,7 +171,7 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
-        grid = new GridEditorView(this, scroll, this, HomeSyncService.editingFrames(widgetSize.getWidth()));
+        grid = new GridEditorView(this, scroll, this, widgetSize.getWidth());
         scroll.addView(grid, new ScrollView.LayoutParams(-1, -2));
         panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(panel, new FrameLayout.LayoutParams(0, 0));
@@ -164,6 +184,10 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         scaleControl = new WidgetScaleControl(this);
         scaleControl.setPadding(0, dp(10), 0, 0);
         scaleControl.onScalesChanged(this::setDraftScales);
+        scaleControl.onProviderChanged(() -> {
+            WidgetLayoutState.Slot slot = draft.find(selected);
+            if (slot != null) refreshDraftPreview(slot);
+        });
         selectedTools.addView(scaleControl, new LinearLayout.LayoutParams(-1, -2));
         controls = new ScrollView(this);
         controls.addView(selectedTools);
@@ -193,7 +217,8 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         boolean anchored = local != null && !local.isEmpty() && new Rect(0, 0, root.getWidth(), root.getHeight())
                 .contains(local.centerX(), local.centerY());
         boolean fullAnchor = configuration && anchored && local.width() >= dp(110) && local.height() >= dp(110);
-        int width = Math.min(availableWidth, fullAnchor ? local.width() : dp(widgetSize.getWidth()));
+        int width = Math.min(availableWidth, Math.max(dp(214),
+                fullAnchor ? local.width() : dp(widgetSize.getWidth())));
         int height = Math.min(availableHeight, fullAnchor ? local.height() : dp(widgetSize.getHeight()));
         int x = anchored ? local.left : insets.left + (availableWidth - width) / 2;
         int y = anchored ? local.bottom - height : insets.top + (availableHeight - height) / 2;
@@ -221,24 +246,22 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
             }
             placeSurface(controls, toolsX, controlsY, toolsWidth, controlsHeight);
         }
-        if (placeSurface(panel, x, y, width, height)) {
-            Log.i("WidgetLab", "home_edit_bounds home=" + homeId + " source=" + anchor
-                    + " panel=" + new Rect(x + origin[0], y + origin[1], x + origin[0] + width, y + origin[1] + height));
-        }
-        boolean narrow = width < dp(205);
+        placeSurface(panel, x, y, width, height);
+        boolean narrow = width < dp(265);
+        title.setVisibility(width < dp(215) ? View.GONE : View.VISIBLE);
+        undo.setVisibility(width < dp(182) && history.isEmpty() ? View.GONE : View.VISIBLE);
         if (!TextUtils.equals(title.getText(), narrow ? "편집" : "배치 편집")) {
             title.setText(narrow ? "편집" : "배치 편집");
         }
     }
 
-    private boolean placeSurface(View view, int x, int y, int width, int height) {
+    private void placeSurface(View view, int x, int y, int width, int height) {
         FrameLayout.LayoutParams old = (FrameLayout.LayoutParams) view.getLayoutParams();
-        if (old.width == width && old.height == height && old.leftMargin == x && old.topMargin == y) return false;
-        FrameLayout.LayoutParams next = new FrameLayout.LayoutParams(width, height, Gravity.TOP | Gravity.LEFT);
+        if (old.width == width && old.height == height && old.leftMargin == x && old.topMargin == y) return;
+        FrameLayout.LayoutParams next = new FrameLayout.LayoutParams(width, height, Gravity.TOP | Gravity.START);
         next.leftMargin = x;
         next.topMargin = y;
         view.setLayoutParams(next);
-        return true;
     }
 
     @Override
@@ -265,6 +288,7 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
             tell("이 위치에 위젯을 놓을 공간이 부족합니다.");
             return;
         }
+        remember();
         draft = updated;
         if (before != null && (before.width != slot.width || before.height != slot.height)) refreshDraftPreview(slot);
         drawDraft();
@@ -277,7 +301,8 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         if (slot == null) return;
         AppWidgetProviderInfo info = manager.getAppWidgetInfo(id);
         String label = info == null ? "연결된 위젯" : WidgetLayoutState.label(this, info);
-        PlacementDialog.show(this, label, draft, slot, false, "적용", updated -> {
+        PlacementDialog.show(this, label, draft, slot, null, "적용", updated -> {
+            remember();
             draft = updated;
             WidgetLayoutState.Slot after = updated.find(id);
             if (slot.width != after.width || slot.height != after.height) refreshDraftPreview(after);
@@ -290,6 +315,7 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
     private void removeSelected() {
         if (draft.find(selected) == null) return;
         renderScalePreview();
+        remember();
         draft = draft.remove(selected);
         drawDraft();
         tell("저장하면 위젯이 삭제됩니다.");
@@ -301,6 +327,10 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         WidgetLayoutState.Slot resized = slot.withScales(contentScale, zoom);
         WidgetLayoutState updated = draft.place(resized);
         if (updated == null) return;
+        long now = SystemClock.uptimeMillis();
+        if (scaleChangedId != slot.id || now - scaleChangedAt > 650) remember();
+        scaleChangedId = slot.id;
+        scaleChangedAt = now;
         draft = updated;
         grid.updateDraftSlot(draft, resized);
         boolean schedule = pendingPreviewSlot == 0;
@@ -314,21 +344,27 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
         WidgetLayoutState.Slot slot = draft.find(pendingPreviewSlot);
         pendingPreviewSlot = 0;
         if (slot == null) return;
-        long started = SystemClock.uptimeMillis();
-        LiveWidgetView.Preview preview = refreshDraftPreview(slot);
-        if (selected == slot.id) {
-            scaleControl.setPreviewStatus(preview == null,
-                    preview != null && preview.screenFit == WidgetScreenFit.Result.NO_SPACE);
-            positionPanel();
-        }
-        if (preview != null) Log.d("WidgetLab", "home_scale_preview id=" + slot.id + " scale=" + slot.contentScale
-                + " zoom=" + slot.zoom + " fit=" + preview.screenFit
-                + " elapsed_ms=" + (SystemClock.uptimeMillis() - started));
+        refreshDraftPreview(slot);
     }
 
-    private LiveWidgetView.Preview refreshDraftPreview(WidgetLayoutState.Slot slot) {
-        GridGeometry geometry = new GridGeometry(widgetSize.getWidth(), draft.columns, draft.gapDp);
-        return grid.previewDraft(slot, geometry.size(slot.width, slot.height));
+    @Override
+    public void previewApplied(int id, int percent) {
+        if (selected != id || scaleControl == null) return;
+        WidgetLayoutState.Slot slot = draft.find(selected);
+        if (slot != null && percent > 0) scaleControl.measureLimit(id, displaySize(slot));
+        scaleControl.setPreviewStatus(percent);
+        positionPanel();
+    }
+
+    private SizeF displaySize(WidgetLayoutState.Slot slot) {
+        return new GridGeometry(widgetSize.getWidth(), draft.columns, draft.gapDp)
+                .size(slot.width, slot.height);
+    }
+
+    private void refreshDraftPreview(WidgetLayoutState.Slot slot) {
+        SizeF size = displaySize(slot);
+        if (slot.id == selected) scaleControl.measureLimit(slot.id, size);
+        grid.previewDraft(slot, size);
     }
 
     private void openWidgetSettings(int id) {
@@ -336,12 +372,57 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
             WidgetHostSession.get(this).host.startAppWidgetConfigureActivityForResult(
                     this, id, 0, CONFIGURE_WIDGET, null);
         } catch (RuntimeException error) {
-            Log.w("WidgetLab", "home_widget_configuration_failed id=" + id, error);
+            Log.w("GetPage", "home_widget_configuration_failed");
             tell("이 위젯의 설정 화면을 열지 못했습니다.");
         }
     }
 
+    private void remember() {
+        scaleChangedId = 0;
+        if (history.size() == 20) history.removeFirst();
+        history.addLast(draft);
+        undo.setEnabled(true);
+    }
+
+    private void undoChange() {
+        if (history.isEmpty()) return;
+        renderScalePreview();
+        scaleChangedId = 0;
+        WidgetLayoutState current = draft;
+        draft = history.removeLast();
+        for (WidgetLayoutState.Slot slot : draft.slots) {
+            WidgetLayoutState.Slot before = current.find(slot.id);
+            if (before == null) selected = slot.id;
+            if (before == null || before.contentScale != slot.contentScale || before.zoom != slot.zoom
+                    || before.width != slot.width || before.height != slot.height) refreshDraftPreview(slot);
+        }
+        drawDraft();
+        if (selected != 0) grid.reveal(selected);
+        undo.announceForAccessibility("이전 배치로 되돌렸습니다.");
+    }
+
+    // Android 12 compatibility. API 33+ uses the predictive back dispatcher in build().
+    @android.annotation.SuppressLint("GestureBackNavigation")
+    @Override
+    public void onBackPressed() {
+        discardOrClose();
+    }
+
+    private void discardOrClose() {
+        if (draft == null || Arrays.equals(original, draft.placementSnapshot())) {
+            finish();
+            return;
+        }
+        android.app.AlertDialog question = new android.app.AlertDialog.Builder(this)
+                .setTitle("변경한 배치를 저장할까요?")
+                .setNegativeButton("계속 편집", null)
+                .setNeutralButton("변경 취소", (dialog, which) -> finish())
+                .setPositiveButton("저장", (dialog, which) -> save()).show();
+        PageUi.styleDialog(question);
+    }
+
     private void drawDraft() {
+        undo.setEnabled(!history.isEmpty());
         if (draft.find(selected) == null) selected = 0;
         grid.display(draft, selected);
         updateToolbar();
@@ -355,6 +436,9 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
             actions.showWidget(info == null ? "연결된 위젯" : WidgetLayoutState.label(this, info), slot.width, slot.height,
                     info != null && info.configure != null);
             scaleControl.setScales(slot.contentScale, slot.zoom);
+            scaleControl.measureLimit(slot.id, displaySize(slot));
+            int shown = grid.appliedZoom(slot.id);
+            if (shown > 0) scaleControl.setPreviewStatus(shown);
         }
         positionPanel();
     }
@@ -365,6 +449,20 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
             tell("홈 배치가 바뀌었습니다. 편집을 다시 열어 주세요.");
             finish();
             return;
+        }
+        renderScalePreview();
+        WidgetLayoutState.Slot slot = draft.find(selected);
+        if (slot != null) {
+            scaleControl.measureLimit(slot.id, displaySize(slot));
+            int visible = scaleControl.zoomForSave();
+            if (slot.zoom != visible) {
+                WidgetLayoutState adjusted = draft.place(slot.withScales(slot.contentScale, visible));
+                if (adjusted == null) {
+                    tell("배율을 저장하지 못했습니다.");
+                    return;
+                }
+                draft = adjusted;
+            }
         }
         int[] finalPositions = draft.placementSnapshot();
         if (!Arrays.equals(original, finalPositions)) {
@@ -378,7 +476,6 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
                 if (updated.find(previous.id) == null) session.delete(previous.id);
             }
             if (!HomeSyncService.homeLayoutChanged()) HomeSyncService.resumeIfEnabled(this);
-            Log.i("WidgetLab", "home_edit_saved home=" + homeId);
         }
         finish();
     }
@@ -402,6 +499,7 @@ public final class HomeEditActivity extends Activity implements GridEditorView.E
 
     @Override
     protected void onDestroy() {
+        HomeSyncService.unobserve(publishedPreview);
         if (grid != null) {
             grid.removeCallbacks(drawScalePreview);
             grid.detachWidgets();

@@ -2,7 +2,10 @@ package dev.widgetlab.dashboard;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.graphics.Bitmap;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.EditText;
@@ -16,7 +19,7 @@ final class PlacementDialog {
     private PlacementDialog() {}
 
     static void show(Activity activity, String name, WidgetLayoutState layout, WidgetLayoutState.Slot original,
-                     boolean editScales, String confirm, Predicate<WidgetLayoutState> save) {
+                     GridEditorView editor, String confirm, Predicate<WidgetLayoutState> save) {
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(activity, 22), dp(activity, 4), dp(activity, 22), dp(activity, 10));
@@ -34,9 +37,18 @@ final class PlacementDialog {
         EditText width = number(activity, span, "가로 칸", original.width);
         EditText height = number(activity, span, "세로 칸", original.height);
         form.addView(span);
-        WidgetScaleControl scale = editScales ? new WidgetScaleControl(activity) : null;
+        WidgetScaleControl scale = editor != null ? new WidgetScaleControl(activity) : null;
+        WidgetPreviewView image = new WidgetPreviewView(activity, true);
         if (scale != null) {
             scale.setScales(original.contentScale, original.zoom);
+            // Reserve the status line so changing scale cannot move the slider under the finger.
+            scale.setPreviewHint("홈과 같은 비율로 표시합니다");
+            image.setContentDescription(name + " 홈 비율 미리보기");
+            int heightDp = activity.getResources().getConfiguration().screenHeightDp;
+            LinearLayout.LayoutParams preview = new LinearLayout.LayoutParams(-1,
+                    dp(activity, Math.min(166, Math.max(84, heightDp * .19f))));
+            preview.topMargin = dp(activity, 12);
+            form.addView(image, preview);
             LinearLayout.LayoutParams controls = new LinearLayout.LayoutParams(-1, -2);
             controls.topMargin = dp(activity, 12);
             form.addView(scale, controls);
@@ -58,10 +70,15 @@ final class PlacementDialog {
             try {
                 int x = number(column);
                 int y = number(row);
+                int w = number(width);
+                int h = number(height);
+                if (scale != null && w > 0 && w <= layout.columns && h > 0 && h <= WidgetLayoutState.MAX_SLOT_HEIGHT) {
+                    scale.measureLimit(original.id, new GridGeometry(editor.previewWidth(), layout.columns, layout.gapDp).size(w, h));
+                }
                 WidgetLayoutState.Slot slot = new WidgetLayoutState.Slot(original.id,
-                        x - 1, y - 1, number(width), number(height),
+                        x - 1, y - 1, w, h,
                         scale == null ? original.contentScale : scale.contentPercent(),
-                        scale == null ? original.zoom : scale.zoomPercent());
+                        scale == null ? original.zoom : scale.zoomForSave());
                 if (x <= 0 || y <= 0 || !slot.fits(layout.columns)) {
                     showError(error, scroll, form, "열과 행의 범위, 가로와 세로 칸 수를 확인해 주세요.");
                 } else {
@@ -78,6 +95,48 @@ final class PlacementDialog {
         }));
         dialog.show();
         PageUi.styleDialog(dialog);
+        if (scale != null) {
+            Runnable render = () -> {
+                if (!dialog.isShowing()) return;
+                int w, h;
+                try {
+                    w = number(width);
+                    h = number(height);
+                } catch (NumberFormatException incomplete) {
+                    w = h = 0;
+                }
+                if (w < 1 || w > layout.columns || h < 1 || h > WidgetLayoutState.MAX_SLOT_HEIGHT) {
+                    image.show(original.id, null, null, null);
+                    scale.setPreviewStatus(0);
+                    return;
+                }
+                GridGeometry geometry = new GridGeometry(editor.previewWidth(), layout.columns, layout.gapDp);
+                scale.measureLimit(original.id, geometry.size(w, h));
+                WidgetRenderSize size = new WidgetRenderSize(geometry.size(w, h), scale.contentPercent(), scale.zoomPercent());
+                Bitmap current = editor.matchingImage(original.id, size);
+                LiveWidgetView.Preview draft = current == null
+                        ? GridEditorView.drawProvider(activity, original.id, size, false) : null;
+                image.show(original.id, draft == null ? current : draft.bitmap, size,
+                        draft != null ? draft.motion : current == null ? null : editor.matchingMotion(original.id));
+                scale.setPreviewStatus(draft != null ? draft.appliedZoom
+                        : current != null ? editor.appliedZoom(original.id) : 0);
+            };
+            Runnable redraw = () -> {
+                image.removeCallbacks(render);
+                image.postOnAnimation(render);
+            };
+            TextWatcher watcher = new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable s) { redraw.run(); }
+            };
+            width.addTextChangedListener(watcher);
+            height.addTextChangedListener(watcher);
+            scale.onScalesChanged((content, zoom) -> redraw.run());
+            scale.onProviderChanged(redraw);
+            dialog.setOnDismissListener(ignored -> image.removeCallbacks(render));
+            redraw.run();
+        }
         if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         form.requestFocus();
@@ -96,7 +155,7 @@ final class PlacementDialog {
         input.setId(View.generateViewId());
         input.setSingleLine(true);
         input.setInputType(InputType.TYPE_CLASS_NUMBER);
-        input.setText(Integer.toString(value));
+        input.setText(input.getContext().getString(R.string.grid_number, value));
         input.setContentDescription(label);
         input.setSelectAllOnFocus(true);
         PageUi.input(activity, input);

@@ -1,0 +1,44 @@
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:9.3.0'
+    }
+}
+
+apply plugin: 'com.android.application'
+
+// Validate the exact delivery artifact using the version of bundletool shipped with AGP.
+tasks.register('validateReleaseBundle', JavaExec) {
+    dependsOn 'bundleRelease'
+    classpath = buildscript.configurations.classpath
+    mainClass.set('com.android.tools.build.bundletool.BundleToolMain')
+    args 'validate', "--bundle=${layout.buildDirectory.get()}/outputs/bundle/release/GetPage-release.aab"
+}
+
+android {
+    namespace = 'dev.widgetlab.dashboard'
+    compileSdk = 36
+    defaultConfig {
+        applicationId = 'dev.widgetlab.dashboard'
+        minSdk = 31
+        targetSdk = 36
+        versionCode = 24
+        versionName = '0.24'
+    }
+    sourceSets {
+        main {
+            manifest.srcFile 'dashboard/AndroidManifest.xml'
+            java.srcDirs = ['dashboard/src']
+            res.srcDirs = ['dashboard/res']
+            assets.srcDirs = ['dashboard/assets']
+        }
+    }
+    buildTypes {
+        release {
+            debuggable = false
+        }
+    }
+}

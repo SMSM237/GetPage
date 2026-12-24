@@ -5,11 +5,11 @@
     <color name="accent">#C5BCFF</color>
     <color name="on_accent">#261D69</color>
     <color name="accent_surface">#3C3462</color>
-    <color name="paper">#1B1A27</color>
-    <color name="canvas">#151421</color>
-    <color name="line">#413D55</color>
-    <color name="white">#252438</color>
-    <color name="tile_surface">#2C2940</color>
+    <color name="paper">#101421</color>
+    <color name="canvas">#1C2130</color>
+    <color name="line">#3E465B</color>
+    <color name="white">#22283A</color>
+    <color name="tile_surface">#2B3247</color>
     <color name="danger">#FFB3BE</color>
     <color name="disabled_ink">#938DAA</color>
     <color name="positive">#A6DEC9</color>

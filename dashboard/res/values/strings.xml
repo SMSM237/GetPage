@@ -1,6 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">GetPage</string>
+    <string name="home_top_label">맨 위로</string>
+    <string name="edit_layout">배치 편집</string>
+    <string name="link_home">GetPage를 홈에 추가하면 자동 갱신을 시작합니다.</string>
+    <string name="check_home">일부 위젯의 연결 또는 홈 반영을 확인해 주세요.\n%1$s</string>
+    <string name="page_summary">위젯 %1$d개  ·  %2$d열</string>
+    <string name="widget_count">위젯 %1$d개</string>
+    <string name="choose_variant">%1$s  ·  모양 %2$d개 중 선택</string>
+    <string name="grid_columns">가로 %1$d열</string>
+    <string name="grid_spacing">위젯 간격 %1$s</string>
+    <string name="background_opacity">불투명도 %1$d%%</string>
+    <string name="widget_dimensions">%1$d × %2$d칸</string>
+    <string name="scale_percentage">%1$s %2$d%%</string>
+    <string name="grid_number">%1$d</string>
     <string name="widget_setup">GetPage 설정</string>
     <string name="home_sync_enable">GetPage · 갱신 켜기</string>
     <string name="home_sync_title">GetPage 자동 갱신</string>

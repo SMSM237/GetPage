@@ -6,6 +6,7 @@ import android.graphics.RectF;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
+import android.widget.CompoundButton;
 import android.widget.TextView;
 
 import java.util.ArrayList;
@@ -70,6 +71,15 @@ final class WidgetControls {
         return bounds.intersect(0, 0, 1, 1) ? new Target(target.key, target.label, bounds) : null;
     }
 
+    static boolean perform(View target) {
+        if (target == null) return false;
+        if (!(target instanceof CompoundButton)) return target.performClick();
+        CompoundButton button = (CompoundButton) target;
+        boolean before = button.isChecked();
+        // CompoundButton may return false after sending a successful checked-change response.
+        return button.performClick() || button.isChecked() != before;
+    }
+
     static View findCurrent(LiveWidgetView host, String key) {
         if (key == null || key.length() > 250) return null;
         for (Control control : controls(host)) {
@@ -90,7 +100,8 @@ final class WidgetControls {
         if (view.getVisibility() != View.VISIBLE || !view.isEnabled() || view.getAlpha() < .05f
                 || view instanceof AdapterView || result.size() >= MAX_REGIONS || path.length() > 180) return;
 
-        if (view != host && view.hasOnClickListeners()) {
+        // RemoteViews can attach a checked-change response without an OnClickListener.
+        if (view != host && (view.hasOnClickListeners() || (view instanceof CompoundButton && view.isClickable()))) {
             Rect hit = new Rect(0, 0, view.getWidth(), view.getHeight());
             host.offsetDescendantRectToMyCoords(view, hit);
             int width = host.getWidth();
