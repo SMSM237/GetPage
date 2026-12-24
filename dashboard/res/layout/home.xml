@@ -13,9 +13,9 @@
         android:textSize="14sp" android:textColor="#FFFFFFFF" android:background="@drawable/home_badge" />
     <ImageView android:id="@+id/home_top" android:layout_width="48dp" android:layout_height="48dp"
         android:layout_gravity="bottom|end" android:scaleType="center" android:src="@drawable/home_top_icon"
-        android:contentDescription="맨 위로" android:visibility="gone" android:focusable="true" />
+        android:contentDescription="@string/home_top_label" android:visibility="gone" android:focusable="true" />
     <ImageView android:id="@+id/home_edit" android:layout_width="48dp" android:layout_height="48dp"
-        android:layout_gravity="bottom|left" android:scaleType="center" android:src="@drawable/home_edit_icon"
-        android:contentDescription="배치 편집" android:visibility="gone" android:focusable="true" />
+        android:layout_gravity="bottom|start" android:scaleType="center" android:src="@drawable/home_edit_icon"
+        android:contentDescription="@string/edit_layout" android:visibility="gone" android:focusable="true" />
 </FrameLayout>
 
